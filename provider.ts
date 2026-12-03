@@ -71,14 +71,124 @@ class Provider {
       return [];
     }
 
-    return data.shows
-      .filter((item: any) => item.url && item.url.indexOf("/anime/") === 0)
-      .map((item: any) => ({
-        id: item.url.replace("/anime/", "") + suffix,
-        title: item.name,
-        url: `${this.base}${item.url}`,
-        subOrDub: query.dub ? "dub" : "sub",
-      }));
+    const shows = data.shows.filter((item: any) => item.url && item.url.indexOf("/anime/") === 0);
+    const subOrDub = query.dub ? "dub" : "sub";
+    const single = (item: any) => ({
+      id: item.url.replace("/anime/", "") + suffix,
+      title: item.name,
+      url: `${this.base}${item.url}`,
+      subOrDub,
+    });
+
+    // Auto flow, but no title carries a season marker (e.g. "...: The Final Season"):
+    // pick the AniWorld season whose episode count equals the media's episode count.
+    const epCount = media && media.episodeCount ? Number(media.episodeCount) : 0;
+    if (!season && epCount > 1 && !movieMatch && !(media && media.format === "MOVIE")) {
+      const picked: any[] = [];
+      for (let i = 0; i < shows.length; i++) {
+        const item = shows[i];
+        if (i >= 3) {
+          picked.push(single(item));
+          continue;
+        }
+        const slug = item.url.replace("/anime/", "");
+        const nums = await this.seasonNumbers(slug);
+        let chosen = 0;
+        if (nums.length > 1) {
+          for (const n of nums) {
+            const c = await this.episodeCount(slug, n);
+            console.log("aniworld search: " + slug + " staffel-" + n + " has " + c + " episodes (media has " + epCount + ")");
+            if (c === epCount) {
+              chosen = n;
+              break;
+            }
+          }
+        }
+        if (chosen > 1) {
+          picked.push({
+            id: `${slug}|season:${chosen}` + (query.dub ? "|dub" : ""),
+            title: item.name,
+            url: `${this.base}${item.url}/staffel-${chosen}`,
+            subOrDub,
+          });
+        } else {
+          picked.push(single(item));
+        }
+      }
+      return picked;
+    }
+
+    // A manual search in Seanime carries no media info and no season marker,
+    // so every result would map to season 1. Offer one entry per season instead.
+    if (!season && titles.length === 1 && !movieMatch) {
+      const out: any[] = [];
+      for (let i = 0; i < shows.length; i++) {
+        const item = shows[i];
+        if (i >= 5) {
+          out.push(single(item));
+          continue;
+        }
+        const slug = item.url.replace("/anime/", "");
+        const nums = await this.seasonNumbers(slug);
+        if (nums.length > 1) {
+          for (const n of nums) {
+            out.push({
+              id: `${slug}|season:${n}` + (query.dub ? "|dub" : ""),
+              title: `${item.name} (Staffel ${n})`,
+              url: `${this.base}${item.url}/staffel-${n}`,
+              subOrDub,
+            });
+          }
+        } else {
+          out.push(single(item));
+        }
+      }
+      return out;
+    }
+
+    return shows.map(single);
+  }
+
+  // Season numbers (>0) that AniWorld lists for a show, ascending.
+  async seasonNumbers(slug: string): Promise<number[]> {
+    const nums: number[] = [];
+    try {
+      const r = await fetch(`${this.base}/anime/${slug}`, { headers: { "Referer": `${this.base}/` } });
+      const page = await r.text();
+      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`/anime/${esc}/staffel-(\\d+)`, "gi");
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(page)) !== null) {
+        const n = parseInt(m[1], 10);
+        if (n > 0 && nums.indexOf(n) === -1) nums.push(n);
+      }
+      nums.sort((a, b) => a - b);
+    } catch (e) {
+      console.log("aniworld search: season lookup failed for " + slug);
+    }
+    return nums;
+  }
+
+  // Number of distinct episodes on one AniWorld season page.
+  async episodeCount(slug: string, season: number): Promise<number> {
+    try {
+      const r = await fetch(`${this.base}/anime/${slug}/staffel-${season}`, { headers: { "Referer": `${this.base}/` } });
+      const page = await r.text();
+      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`/anime/${esc}/staffel-${season}/episode-(\\d+)`, "gi");
+      const seen: { [k: string]: boolean } = {};
+      let count = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(page)) !== null) {
+        if (!seen[m[1]]) {
+          seen[m[1]] = true;
+          count++;
+        }
+      }
+      return count;
+    } catch (e) {
+      return 0;
+    }
   }
 
   // Returns the season number found in a title, or 0 if there is no marker.
