@@ -6,7 +6,7 @@ class Provider {
 
   getSettings(): Settings {
     return {
-      episodeServers: ["VidMoly"],
+      episodeServers: ["VOE", "VidMoly"],
       supportsDub: true,
     };
   }
@@ -131,50 +131,142 @@ class Provider {
       path: attr(tag, "data-play-url"),
       host: attr(tag, "data-provider-name"),
       label: attr(tag, "data-language-label"),
+      langId: attr(tag, "data-language-id"),
     }));
 
-    const vidmoly = buttons.filter((b: any) => b.host.toLowerCase() === "vidmoly");
-    if (vidmoly.length === 0) {
-      console.log("aniworld: no Vidmoly buttons, hosters found: " + buttons.map((b: any) => b.host).join(","));
-      throw new Error("This episode has no Vidmoly link.");
+    const wanted = String(_server || "VidMoly").toLowerCase();
+    if (wanted !== "voe" && wanted !== "vidmoly") {
+      throw new Error("Server " + _server + " is not supported.");
+    }
+
+    const candidates = buttons.filter((b: any) => b.host.toLowerCase() === wanted);
+    if (candidates.length === 0) {
+      console.log("aniworld: no " + wanted + " buttons, hosters found: " + buttons.map((b: any) => b.host).join(","));
+      throw new Error("No " + wanted + " link found for this episode.");
     }
 
     const isDubLabel = (l: string) => /synchron/i.test(l);
     const pick =
-      vidmoly.find((b: any) => (wantDub ? isDubLabel(b.label) : !isDubLabel(b.label))) || vidmoly[0];
-    console.log("aniworld: using Vidmoly [" + pick.label + "]");
+      candidates.find((b: any) => (wantDub ? isDubLabel(b.label) : !isDubLabel(b.label))) || candidates[0];
+    console.log("aniworld: using " + wanted + " [" + pick.label + "]");
 
     const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
-    const redirRes = await fetch(target, { headers: { "User-Agent": UA, "Referer": pageUrl } });
-    let html = await redirRes.text();
-    if (!html) throw new Error("Empty response from the AniWorld redirect, status " + redirRes.status);
 
-    const streamRe = /file\s*:\s*['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i;
-    const anyStreamRe = /https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i;
-    let found = html.match(streamRe) || html.match(anyStreamRe);
+    if (wanted === "voe") {
+      return await this.resolveVoe(target, pageUrl, UA);
+    }
+    return await this.resolveVidmoly(target, pageUrl, UA);
+  }
 
-    // If the redirect page names a Vidmoly embed URL in plain text, load that page once.
-    if (!found) {
-      const embed = html.match(/https?:\/\/(?:www\.)?vidmoly\.[a-z]+\/[^"'\s\\<>]+/i);
-      if (embed) {
-        console.log("aniworld: following embed URL " + embed[0]);
-        const embedRes = await fetch(embed[0], { headers: { "User-Agent": UA, "Referer": pageUrl } });
-        html = await embedRes.text();
-        found = html.match(streamRe) || html.match(anyStreamRe);
-      }
+  // ---------------------------------------------------------------- VidMoly
+
+  async resolveVidmoly(target: string, pageUrl: string, UA: string): Promise<EpisodeServer> {
+    const embedRes = await fetch(target, { headers: { "User-Agent": UA, "Referer": pageUrl } });
+    const html = await embedRes.text();
+    if (!html) throw new Error("Empty Vidmoly response, status " + embedRes.status);
+
+    const m =
+      html.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i) ||
+      html.match(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i);
+    if (!m) {
+      console.log("aniworld: no m3u8 in hoster page, status " + embedRes.status + ": " + html.slice(0, 300));
+      throw new Error("Could not find a stream URL in the Vidmoly page.");
     }
 
-    if (!found) {
-      console.log("aniworld: no m3u8 found, redirect status " + redirRes.status +
-        ", length " + html.length + ", start: " + html.slice(0, 3000));
-      throw new Error("AniWorld did not return a Vidmoly page for this episode (see log).");
-    }
-
-    const url = (found[1] || found[0]).replace(/\\\//g, "/");
     return {
       server: "VidMoly",
       headers: { "Referer": "https://vidmoly.net/", "User-Agent": UA },
-      videoSources: [{ url, type: "m3u8", quality: "auto", subtitles: [] }],
+      videoSources: [{ url: (m[1] || m[0]).replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }],
     };
+  }
+
+  // -------------------------------------------------------------------- VOE
+
+  async resolveVoe(target: string, pageUrl: string, UA: string): Promise<EpisodeServer> {
+    const pageHeaders = {
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "User-Agent": UA,
+    };
+
+    // 1) AniWorld's play-url redirects to a VOE domain (domains rotate).
+    const firstRes = await fetch(target, { headers: { ...pageHeaders, "Referer": pageUrl } });
+    if (!firstRes.ok) throw new Error("VOE request failed, status " + firstRes.status);
+    let html = await firstRes.text();
+    let finalUrl = (firstRes as any).url || target;
+
+    // 2) VOE sometimes answers with a tiny page that redirects via JS.
+    //    Follow it (at most twice) until the JSON payload shows up.
+    for (let hop = 0; hop < 2 && !this.hasVoePayload(html); hop++) {
+      const redirect = html.match(/(?:window\.)?location(?:\.href)?\s*=\s*(["'])(https?:\/\/[^"']+)\1/i);
+      if (!redirect) break;
+      console.log("aniworld: following VOE JS redirect to " + redirect[2].split("?")[0]);
+      const res = await fetch(redirect[2], { headers: { ...pageHeaders, "Referer": finalUrl } });
+      if (!res.ok) throw new Error("VOE redirect request failed, status " + res.status);
+      html = await res.text();
+      finalUrl = (res as any).url || redirect[2];
+    }
+
+    const sources = this.extractVoeSources(html);
+    if (sources.length === 0) {
+      throw new Error("VOE stream data could not be decoded.");
+    }
+
+    return {
+      server: "VOE",
+      headers: { "Referer": finalUrl, "User-Agent": UA },
+      videoSources: sources,
+    };
+  }
+
+  hasVoePayload(html: string): boolean {
+    return /<script\b[^>]*type=["']application\/json["']/i.test(html);
+  }
+
+  padBase64(value: string): string {
+    const standard = String(value).replace(/-/g, "+").replace(/_/g, "/");
+    return standard + "===".slice((standard.length + 3) % 4);
+  }
+
+  // Decoding chain used by VOE's current player page:
+  // ROT13 -> strip junk markers -> base64 -> reverse with -3 char shift -> base64 -> JSON
+  unpackVoe(packed: string): string {
+    let text = String(packed).replace(/[a-zA-Z]/g, (ch: string) => {
+      const base = ch <= "Z" ? 65 : 97;
+      return String.fromCharCode(((ch.charCodeAt(0) - base + 13) % 26) + base);
+    });
+
+    for (const marker of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
+      text = text.split(marker).join("");
+    }
+
+    const shifted = CryptoJS.enc.Latin1.stringify(CryptoJS.enc.Base64.parse(this.padBase64(text)));
+    let reversed = "";
+    for (let i = shifted.length - 1; i >= 0; i--) {
+      reversed += String.fromCharCode(shifted.charCodeAt(i) - 3);
+    }
+    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(this.padBase64(reversed)));
+  }
+
+  extractVoeSources(html: string): VideoSource[] {
+    const blob = html.match(/<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (!blob) {
+      console.log("aniworld: VOE payload not found: " + html.slice(0, 300));
+      throw new Error("VOE application/json payload not found.");
+    }
+
+    const parsed = JSON.parse(blob[1].trim());
+    const packed = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (typeof packed !== "string" || !packed) {
+      throw new Error("VOE payload was empty or had an unexpected format.");
+    }
+
+    const info = JSON.parse(this.unpackVoe(packed));
+    if (typeof info?.source === "string" && info.source) {
+      return [{ url: info.source, type: "m3u8", quality: "auto", subtitles: [] }];
+    }
+    if (typeof info?.direct_access_url === "string" && info.direct_access_url) {
+      return [{ url: info.direct_access_url, type: "mp4", quality: "auto", subtitles: [] }];
+    }
+    return [];
   }
 }
