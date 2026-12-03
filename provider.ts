@@ -12,18 +12,35 @@ class Provider {
   }
 
   async search(query: SearchOptions): Promise<SearchResult[]> {
-    const seasonMatch = query.query.match(/season\s+(\d+)/i);
+    // Collect every title Seanime knows for this media, the season marker
+    // ("II", "2nd Season", ...) is often only in one of them.
+    const titles: string[] = [query.query];
+    const media: any = (query as any).media;
+    if (media) {
+      if (media.englishTitle) titles.push(media.englishTitle);
+      if (media.romajiTitle) titles.push(media.romajiTitle);
+      if (Array.isArray(media.synonyms)) {
+        for (const s of media.synonyms) if (s) titles.push(s);
+      }
+    }
+
+    let season = 0;
+    for (const t of titles) {
+      season = this.detectSeason(t);
+      if (season) break;
+    }
+
     const movieMatch = query.query.match(/\bmovie\b/i);
 
-    const cleanQuery = query.query
-      .replace(/season\s+\d+/i, "")
-      .replace(/\bmovie\b/i, "")
-      .trim();
+    const cleanQuery =
+      this.stripSeasonMarkers(query.query).replace(/\bmovie\b/i, "").trim() || query.query;
 
     let suffix = "";
-    if (seasonMatch) suffix = `|season:${seasonMatch[1]}`;
+    if (season) suffix = `|season:${season}`;
     else if (movieMatch) suffix = `|movie`;
     if (query.dub) suffix += "|dub";
+
+    console.log("aniworld search: query=" + JSON.stringify(query.query) + " -> term=" + JSON.stringify(cleanQuery) + ", detected season=" + (season || "none"));
 
     const url = `${this.base}/api/search/suggest?term=${encodeURIComponent(cleanQuery)}`;
     const res = await fetch(url, {
@@ -61,6 +78,38 @@ class Provider {
         url: `${this.base}${item.url}`,
         subOrDub: query.dub ? "dub" : "sub",
       }));
+  }
+
+  // Returns the season number found in a title, or 0 if there is no marker.
+  // Handles: "Season 2", "2nd Season", "Second Season", "S2", trailing "II".."VI".
+  detectSeason(title: string): number {
+    const t = String(title || "");
+    let m =
+      t.match(/season\s*(\d+)/i) ||
+      t.match(/(\d+)(?:st|nd|rd|th)\s+season/i) ||
+      t.match(/\sS(\d{1,2})\s*$/);
+    if (m) return parseInt(m[1], 10);
+
+    const words: { [k: string]: number } = { second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6 };
+    m = t.match(/\b(second|third|fourth|fifth|sixth)\s+season\b/i);
+    if (m) return words[m[1].toLowerCase()];
+
+    const roman: { [k: string]: number } = { II: 2, III: 3, IV: 4, V: 5, VI: 6 };
+    m = t.match(/\s(II|III|IV|V|VI)\s*$/);
+    if (m) return roman[m[1]];
+
+    return 0;
+  }
+
+  // Removes the season marker so the site search finds the base show.
+  stripSeasonMarkers(title: string): string {
+    return String(title || "")
+      .replace(/\s*season\s*\d+/i, "")
+      .replace(/\s*\d+(?:st|nd|rd|th)\s+season/i, "")
+      .replace(/\s*\b(?:second|third|fourth|fifth|sixth)\s+season\b/i, "")
+      .replace(/\sS\d{1,2}\s*$/, "")
+      .replace(/\s(?:II|III|IV|V|VI)\s*$/, "")
+      .trim();
   }
 
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
