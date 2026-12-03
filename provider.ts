@@ -131,13 +131,12 @@ class Provider {
       path: attr(tag, "data-play-url"),
       host: attr(tag, "data-provider-name"),
       label: attr(tag, "data-language-label"),
-      langId: attr(tag, "data-language-id"),
     }));
 
     const vidmoly = buttons.filter((b: any) => b.host.toLowerCase() === "vidmoly");
     if (vidmoly.length === 0) {
       console.log("aniworld: no Vidmoly buttons, hosters found: " + buttons.map((b: any) => b.host).join(","));
-      throw new Error("No Vidmoly link found for this episode.");
+      throw new Error("This episode has no Vidmoly link.");
     }
 
     const isDubLabel = (l: string) => /synchron/i.test(l);
@@ -146,22 +145,36 @@ class Provider {
     console.log("aniworld: using Vidmoly [" + pick.label + "]");
 
     const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
-    const embedRes = await fetch(target, { headers: { "User-Agent": UA, "Referer": pageUrl } });
-    const html = await embedRes.text();
-    if (!html) throw new Error("Empty Vidmoly response, status " + embedRes.status);
+    const redirRes = await fetch(target, { headers: { "User-Agent": UA, "Referer": pageUrl } });
+    let html = await redirRes.text();
+    if (!html) throw new Error("Empty response from the AniWorld redirect, status " + redirRes.status);
 
-    const m =
-      html.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i) ||
-      html.match(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i);
-    if (!m) {
-      console.log("aniworld: no m3u8 in hoster page, status " + embedRes.status + ": " + html.slice(0, 300));
-      throw new Error("Could not find a stream URL in the Vidmoly page.");
+    const streamRe = /file\s*:\s*['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i;
+    const anyStreamRe = /https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i;
+    let found = html.match(streamRe) || html.match(anyStreamRe);
+
+    // If the redirect page names a Vidmoly embed URL in plain text, load that page once.
+    if (!found) {
+      const embed = html.match(/https?:\/\/(?:www\.)?vidmoly\.[a-z]+\/[^"'\s\\<>]+/i);
+      if (embed) {
+        console.log("aniworld: following embed URL " + embed[0]);
+        const embedRes = await fetch(embed[0], { headers: { "User-Agent": UA, "Referer": pageUrl } });
+        html = await embedRes.text();
+        found = html.match(streamRe) || html.match(anyStreamRe);
+      }
     }
 
+    if (!found) {
+      console.log("aniworld: no m3u8 found, redirect status " + redirRes.status +
+        ", length " + html.length + ", start: " + html.slice(0, 3000));
+      throw new Error("AniWorld did not return a Vidmoly page for this episode (see log).");
+    }
+
+    const url = (found[1] || found[0]).replace(/\\\//g, "/");
     return {
       server: "VidMoly",
       headers: { "Referer": "https://vidmoly.net/", "User-Agent": UA },
-      videoSources: [{ url: (m[1] || m[0]).replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }],
+      videoSources: [{ url, type: "m3u8", quality: "auto", subtitles: [] }],
     };
   }
 }
