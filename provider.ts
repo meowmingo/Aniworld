@@ -248,7 +248,9 @@ class Provider {
     // 2) VOE sometimes answers with a tiny page that redirects via JS.
     //    Follow it (at most twice) until the JSON payload shows up.
     for (let hop = 0; hop < 2 && !this.hasVoePayload(html); hop++) {
-      const redirect = html.match(/(?:window\.)?location(?:\.href)?\s*=\s*(["'])(https?:\/\/[^"']+)\1/i);
+      const redirect =
+        html.match(/(?:window\.)?location(?:\.href)?\s*=\s*(["'])(https?:\/\/[^"']+)\1/i) ||
+        html.match(/location\.(?:replace|assign)\(\s*(["'])(https?:\/\/[^"']+)\1\s*\)/i);
       if (!redirect) break;
       console.log("aniworld: following VOE JS redirect to " + redirect[2].split("?")[0]);
       const res = await fetch(redirect[2], { headers: { ...pageHeaders, "Referer": finalUrl } });
@@ -301,7 +303,7 @@ class Provider {
   extractVoeSources(html: string): VideoSource[] {
     const blob = html.match(/<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i);
     if (!blob) {
-      console.log("aniworld: VOE payload not found: " + html.slice(0, 300));
+      console.log("aniworld: VOE payload not found (page length " + html.length + "): " + html.slice(0, 3000));
       throw new Error("VOE application/json payload not found.");
     }
 
