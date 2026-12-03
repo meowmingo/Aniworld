@@ -40,7 +40,8 @@ class Provider {
     else if (movieMatch) suffix = `|movie`;
     if (query.dub) suffix += "|dub";
 
-    console.log("aniworld search: query=" + JSON.stringify(query.query) + " -> term=" + JSON.stringify(cleanQuery) + ", detected season=" + (season || "none"));
+    console.log("aniworld search: titles seen=" + JSON.stringify(titles));
+    console.log("aniworld search: query=" + JSON.stringify(query.query) + " -> term=" + JSON.stringify(cleanQuery) + ", detected season=" + (season || "none") + ", id suffix=" + JSON.stringify(suffix));
 
     const url = `${this.base}/api/search/suggest?term=${encodeURIComponent(cleanQuery)}`;
     const res = await fetch(url, {
@@ -126,6 +127,7 @@ class Provider {
 
     const season = seasonPart ? seasonPart.split(":")[1] : "1";
     const url = `${this.base}/anime/${slug}/staffel-${season}`;
+    console.log("aniworld episodes: id=" + JSON.stringify(id) + " -> fetching " + url);
 
     const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
     const html = await res.text();
