@@ -111,6 +111,57 @@ class Provider {
   }
 
   async findEpisodeServer(episode: EpisodeDetails, _server: string): Promise<EpisodeServer> {
-    throw new Error("Playback not updated yet for the new AniWorld layout.");
+    const UA =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+    const wantDub = episode.id.indexOf("|dub") !== -1;
+    const pageUrl = episode.url;
+
+    const pageRes = await fetch(pageUrl, { headers: { "User-Agent": UA, "Referer": `${this.base}/` } });
+    const page = await pageRes.text();
+    if (!pageRes.ok || !page) {
+      throw new Error("AniWorld episode page failed, status " + pageRes.status);
+    }
+
+    const attr = (tag: string, name: string): string => {
+      const m = tag.match(new RegExp(name + '="([^"]*)"'));
+      return m ? m[1].replace(/&amp;/g, "&") : "";
+    };
+
+    const buttons = (page.match(/<button[^>]*data-play-url="[^"]+"[^>]*>/g) || []).map((tag: string) => ({
+      path: attr(tag, "data-play-url"),
+      host: attr(tag, "data-provider-name"),
+      label: attr(tag, "data-language-label"),
+      langId: attr(tag, "data-language-id"),
+    }));
+
+    const vidmoly = buttons.filter((b: any) => b.host.toLowerCase() === "vidmoly");
+    if (vidmoly.length === 0) {
+      console.log("aniworld: no Vidmoly buttons, hosters found: " + buttons.map((b: any) => b.host).join(","));
+      throw new Error("No Vidmoly link found for this episode.");
+    }
+
+    const isDubLabel = (l: string) => /synchron/i.test(l);
+    const pick =
+      vidmoly.find((b: any) => (wantDub ? isDubLabel(b.label) : !isDubLabel(b.label))) || vidmoly[0];
+    console.log("aniworld: using Vidmoly [" + pick.label + "]");
+
+    const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
+    const embedRes = await fetch(target, { headers: { "User-Agent": UA, "Referer": pageUrl } });
+    const html = await embedRes.text();
+    if (!html) throw new Error("Empty Vidmoly response, status " + embedRes.status);
+
+    const m =
+      html.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i) ||
+      html.match(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i);
+    if (!m) {
+      console.log("aniworld: no m3u8 in hoster page, status " + embedRes.status + ": " + html.slice(0, 300));
+      throw new Error("Could not find a stream URL in the Vidmoly page.");
+    }
+
+    return {
+      server: "VidMoly",
+      headers: { "Referer": "https://vidmoly.net/", "User-Agent": UA },
+      videoSources: [{ url: (m[1] || m[0]).replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }],
+    };
   }
 }
