@@ -125,10 +125,23 @@ class Provider {
     const shows = await this.suggestShows(term);
     if (shows.length > 0 || !isMovieMedia) return shows;
 
-    const shortTerm = term.split(/\s*[:\-–]\s*/)[0].trim();
-    if (!shortTerm || shortTerm === term) return shows;
-    console.log("aniworld search: no results, retrying with " + JSON.stringify(shortTerm));
-    return this.suggestShows(shortTerm);
+    // Shorter forms of the title, most specific first: up to the first ":" or
+    // "-", up to the first ":", then the first three words.
+    const candidates = [
+      term.split(/\s*[:\-–]\s*/)[0],
+      term.split(/\s*:\s*/)[0],
+      term.split(/\s+/).slice(0, 3).join(" "),
+    ];
+    const tried: string[] = [term];
+    for (const candidate of candidates) {
+      const shortTerm = candidate.trim();
+      if (shortTerm.length < 3 || tried.indexOf(shortTerm) !== -1) continue;
+      tried.push(shortTerm);
+      console.log("aniworld search: no results, retrying with " + JSON.stringify(shortTerm));
+      const found = await this.suggestShows(shortTerm);
+      if (found.length > 0) return found;
+    }
+    return shows;
   }
 
   /** Raw show list from AniWorld's suggest API ([] on any failure). */
@@ -294,8 +307,16 @@ class Provider {
   movieResult(item: any, movie: { number: number; title: string; tag: string }, dub: boolean, manual: boolean): SearchResult {
     const label = `${movie.tag || "Film"} ${movie.number}`;
     let title: string;
-    if (manual) title = movie.title ? `${item.name} - ${movie.title} (${label})` : `${item.name} (${label})`;
-    else title = movie.title || `${item.name} ${label}`;
+    if (manual) {
+      title = movie.title ? `${item.name} - ${movie.title} (${label})` : `${item.name} (${label})`;
+    } else if (!movie.title) {
+      title = `${item.name} ${label}`;
+    } else if (this.normalizeTitle(movie.title).indexOf(this.normalizeTitle(item.name)) !== -1) {
+      title = movie.title;
+    } else {
+      // AniList names these "Show: Subtitle", which is what Seanime compares against.
+      title = `${item.name}: ${movie.title}`;
+    }
     return this.makeResult(item, dub, { movie: movie.number, title });
   }
 
