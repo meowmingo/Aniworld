@@ -31,6 +31,9 @@ class Provider {
   autoLookupLimit: number = 3;
   maxMovies: number = 40;
 
+  // Per-episode titles from ani.zip, per AniList id (Seanime searches twice per match).
+  episodeTitleCache: { [id: string]: string[][] } = {};
+
   // The <script type="application/json"> block holding VOE's packed stream data.
   voePayloadRe: RegExp = /<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i;
 
@@ -387,7 +390,8 @@ class Provider {
     dub: boolean,
     queryText: string
   ): Promise<SearchResult[]> {
-    const total = media.episodeCount ? Number(media.episodeCount) : 0;
+    const total = Math.max(0, Number(media.episodeCount) || 0);
+    const episodeTitles = await this.episodeTitles(media, total);
     const candidates: {
       score: number;
       evidence: boolean;
@@ -422,7 +426,7 @@ class Provider {
       }
       if (!hasFilms) continue;
 
-      const unit = this.bestFilmUnit(await this.movieList(slug), titles, item.name, season, format, total);
+      const unit = this.bestFilmUnit(await this.movieList(slug), titles, item.name, season, format, total, episodeTitles);
       if (!unit) continue;
       const numbers = unit.films.map((f) => f.number);
       candidates.push({
@@ -461,6 +465,8 @@ class Provider {
    * Every entry alone, every run of `total` consecutive entries (Seanime
    * sometimes bundles AniWorld entries into one media), and every run of
    * entries that fit by title or season is scored on:
+   *   episodes (x3) entry k's title vs the title of the media's episode k
+   *                (from ani.zip, the same titles Seanime shows), 0..1 each
    *   title  (x2)  how well the entry titles fit the media titles (0..1 each)
    *   season       +1 per entry tagged with the media's season, -1 if another
    *   kind         +0.3 per entry whose tag fits the format, -0.3 if it doesn't
@@ -474,10 +480,18 @@ class Provider {
     showName: string,
     season: number,
     format: string,
-    total: number
+    total: number,
+    episodeTitles: string[][] = []
   ): { films: Film[]; score: number; evidence: boolean; why: string } | null {
     if (films.length === 0) return null;
     const fits = films.map((f) => Math.max(this.titleFit(f.title, titles, showName), this.titleFit(f.alt, titles, showName)));
+    // Fit of entry i as the media's episode k (0-based), against that episode's titles.
+    const episodeFit = (i: number, k: number): number => {
+      const names = episodeTitles[k];
+      if (!names || names.length === 0) return 0;
+      return Math.max(this.titleFit(films[i].title, names, showName), this.titleFit(films[i].alt, names, showName));
+    };
+    const episodeFits = films.map((_f, i) => episodeTitles.map((_t, k) => episodeFit(i, k)));
     const kind = this.kindTags(format);
     const newest = films[films.length - 1].number || 1;
 
@@ -508,29 +522,75 @@ class Provider {
     if (total > 1) for (let i = 0; i + total <= films.length; i++) add(i, i + total - 1);
     runsWhere((i) => fits[i] > 0);
     if (season) runsWhere((i) => films[i].season === season);
+    // Runs that start at the entry fitting episode 1.
+    if (total > 1 && episodeTitles.length > 0) {
+      for (let i = 0; i + total <= films.length; i++) if (episodeFits[i][0] > 0) add(i, i + total - 1);
+    }
 
     let best: { films: Film[]; score: number; evidence: boolean; why: string } | null = null;
     for (const unit of units) {
       const n = unit.length;
       const mean = (f: (i: number) => number) => unit.reduce((sum, i) => sum + f(i), 0) / n;
       const title = mean((i) => fits[i]);
+      const episodes = episodeTitles.length > 0 ? unit.reduce((sum, i, k) => sum + (episodeFits[i][k] || 0), 0) / n : 0;
       const seasonScore = season ? mean((i) => (films[i].season === season ? 1 : films[i].season > 0 ? -1 : 0)) : 0;
       const kindScore = kind.length
         ? mean((i) => (!films[i].tag ? 0 : kind.indexOf(films[i].tag.toLowerCase()) !== -1 ? 0.3 : -0.3))
         : 0;
       const size = total > 0 ? (n === total ? 0.5 : -0.4 * Math.min(Math.abs(n - total), 3)) : n === 1 ? 0.2 : -0.2;
       const recency = (0.05 * films[unit[n - 1]].number) / newest;
-      const score = 2 * title + seasonScore + kindScore + size + recency;
+      const score = 3 * episodes + 2 * title + seasonScore + kindScore + size + recency;
       if (!best || score > best.score) {
         best = {
           films: unit.map((i) => films[i]),
           score,
-          evidence: title > 0 || seasonScore > 0,
-          why: `title ${title.toFixed(2)}, season ${seasonScore.toFixed(1)}, kind ${kindScore.toFixed(1)}, size ${n}/${total || "?"}`,
+          evidence: episodes > 0 || title > 0 || seasonScore > 0,
+          why: `episodes ${episodes.toFixed(2)}, title ${title.toFixed(2)}, season ${seasonScore.toFixed(1)}, kind ${kindScore.toFixed(1)}, size ${n}/${total || "?"}`,
         };
       }
     }
     return best;
+  }
+
+  /**
+   * The media's episode titles from ani.zip, the source Seanime itself uses
+   * for episode names: index k holds episode k+1's English and romaji titles.
+   * [] if unavailable; generic names like "Episode 3" are left out.
+   */
+  async episodeTitles(media: any, total: number): Promise<string[][]> {
+    const id = media && media.id ? String(media.id) : "";
+    if (!id) return [];
+    if (this.episodeTitleCache[id]) return this.episodeTitleCache[id];
+
+    let data: any = null;
+    try {
+      const res = await fetch(`https://api.ani.zip/v1/episodes?anilist_id=${id}`, { headers: { "Accept": "application/json" } });
+      const text = await res.text();
+      if (res.ok && text && text.trim().startsWith("{")) data = JSON.parse(text);
+    } catch (e) {
+      data = null;
+    }
+
+    const list: string[][] = [];
+    const episodes = data && data.episodes ? data.episodes : {};
+    const count = Math.min(total > 0 ? total : Number(data && data.episodeCount) || 0, 60);
+    for (let k = 1; k <= count; k++) {
+      const ep = episodes[String(k)];
+      const names: string[] = [];
+      if (ep && ep.title) {
+        for (const key of ["en", "x-jat"]) {
+          const name = String(ep.title[key] || "").trim();
+          if (name && !/^(?:episode|ep\.?|ova|oad|special|movie|film)\s*\d*$/i.test(name) && names.indexOf(name) === -1) names.push(name);
+        }
+      }
+      list.push(names);
+    }
+
+    // Keep it only if at least one episode has a usable title.
+    const useful = list.some((names) => names.length > 0) ? list : [];
+    console.log("aniworld match: episode titles for AniList " + id + ": " + (useful.length ? JSON.stringify(useful.map((n) => n[0] || "")) : "none"));
+    this.episodeTitleCache[id] = useful;
+    return useful;
   }
 
   /** Whether a show's season has about as many episodes as the media. */
