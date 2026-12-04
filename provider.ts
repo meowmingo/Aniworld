@@ -47,7 +47,9 @@ class Provider {
   // ================================================================== search
 
   async search(query: SearchOptions): Promise<SearchResult[]> {
-    const media: any = (query as any).media;
+    // Manual search sends an empty media object (id 0): treat that as no media.
+    const given: any = (query as any).media;
+    const media: any = given && given.id ? given : null;
     const dub = !!query.dub;
 
     // Every title Seanime knows for this media: the season marker ("II",
@@ -72,13 +74,17 @@ class Provider {
         ", episodes=" + ((media && media.episodeCount) || "?") + ", dub=" + dub
     );
 
-    const shows = await this.findShows(term, maybeFilm);
+    // Seanime searches once with the romaji and once with the English title,
+    // merges both result lists and keeps the closest title (the first one on a
+    // tie). AniWorld's search can find different shows for each, so for a
+    // film-like media search with every title and rank the same shows both times.
+    const shows = media && maybeFilm ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term, maybeFilm);
     const single = (item: any) => this.makeResult(item, dub, season ? { season } : {});
 
     // Manual search: Seanime sends no media info and the text has no season
     // marker, so every result would map to season 1. Offer one entry per
     // season plus one per movie/OVA instead.
-    if (!season && titles.length === 1) {
+    if (!season && !media) {
       return this.expandShows(shows, this.manualLookupLimit, single, (item, slug) =>
         this.manualEntries(item, slug, dub, single)
       );
@@ -131,16 +137,23 @@ class Provider {
     return term || text;
   }
 
-  /** The typed query plus every title of the media. */
+  /**
+   * Every title of the media, then the typed query if it is not one of them.
+   * The order doesn't depend on which title Seanime searched with, so its
+   * romaji and English searches reach the same answer.
+   */
   collectTitles(text: string, media: any): string[] {
-    const titles: string[] = [text];
+    const titles: string[] = [];
+    const add = (title: any) => {
+      const t = String(title || "").trim();
+      if (t && titles.indexOf(t) === -1) titles.push(t);
+    };
     if (media) {
-      if (media.englishTitle) titles.push(media.englishTitle);
-      if (media.romajiTitle) titles.push(media.romajiTitle);
-      if (Array.isArray(media.synonyms)) {
-        for (const synonym of media.synonyms) if (synonym) titles.push(synonym);
-      }
+      add(media.englishTitle);
+      add(media.romajiTitle);
+      if (Array.isArray(media.synonyms)) for (const synonym of media.synonyms) add(synonym);
     }
+    add(text);
     return titles;
   }
 
@@ -177,6 +190,37 @@ class Provider {
       const found = await this.suggestShows(shortTerm);
       if (found.length > 0) return found;
     }
+    return shows;
+  }
+
+  /**
+   * Shows found by searching with each title of the media (at most four
+   * distinct search terms), merged and ordered by how well their name fits.
+   */
+  async findShowsForTitles(titles: string[], maybeFilm: boolean): Promise<any[]> {
+    const terms: string[] = [];
+    for (const title of titles) {
+      const term = this.searchTerm(title, maybeFilm);
+      if (term && terms.map((t: string) => t.toLowerCase()).indexOf(term.toLowerCase()) === -1) terms.push(term);
+    }
+    // Sorted so both of Seanime's searches use the same terms in the same order.
+    terms.sort();
+
+    const shows: any[] = [];
+    const seen: { [slug: string]: boolean } = {};
+    for (const term of terms.slice(0, 4)) {
+      for (const item of await this.findShows(term, maybeFilm)) {
+        const slug = this.slugOf(item);
+        if (!seen[slug]) {
+          seen[slug] = true;
+          shows.push(item);
+        }
+      }
+    }
+
+    const fit = (item: any) => this.nameFit(item.name, titles);
+    shows.sort((a: any, b: any) => fit(b) - fit(a) || (this.slugOf(a) < this.slugOf(b) ? -1 : 1));
+    console.log("aniworld search: shows for all titles: " + JSON.stringify(shows.map((item: any) => this.slugOf(item))));
     return shows;
   }
 
@@ -401,7 +445,7 @@ class Provider {
       build: (title: string) => SearchResult;
     }[] = [];
 
-    for (let i = 0; i < shows.length && i < this.autoLookupLimit; i++) {
+    for (let i = 0; i < shows.length && i < this.autoLookupLimit + 1; i++) {
       const item = shows[i];
       const slug = this.slugOf(item);
       const nums = await this.seasonNumbers(slug);
@@ -579,7 +623,11 @@ class Provider {
       const names: string[] = [];
       if (ep && ep.title) {
         for (const key of ["en", "x-jat"]) {
-          const name = String(ep.title[key] || "").trim();
+          // ani.zip prefixes some titles: "Extra: The Tragedy of M?"
+          const name = String(ep.title[key] || "")
+            .replace(/^(?:extra|bonus|special|ova|oad)\s*\d*\s*[:\-–]\s*/i, "")
+            .replace(/`/g, "'")
+            .trim();
           if (name && !/^(?:episode|ep\.?|ova|oad|special|movie|film)\s*\d*$/i.test(name) && names.indexOf(name) === -1) names.push(name);
         }
       }
