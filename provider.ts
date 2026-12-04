@@ -79,7 +79,9 @@ class Provider {
     if (isMovieMedia && media && !season) {
       return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
         const nums = await this.seasonNumbers(slug);
-        return nums.indexOf(0) === -1 ? [single(item)] : this.movieEntries(item, false, dub);
+        if (nums.indexOf(0) === -1) return [single(item)];
+        const movies = this.pickMovies(await this.movieList(slug), titles, format);
+        return movies.map((movie) => this.movieResult(item, movie, dub, false));
       });
     }
 
@@ -200,28 +202,113 @@ class Provider {
     }
 
     if (hasMovies) {
-      for (const movie of await this.movieEntries(item, true, dub)) results.push(movie);
+      for (const movie of await this.movieList(slug)) results.push(this.movieResult(item, movie, dub, true));
     }
     return results;
   }
 
-  /** One search result per movie/OVA on a show's "Filme" tab. */
-  async movieEntries(item: any, withShowName: boolean, dub: boolean): Promise<SearchResult[]> {
-    const slug = this.slugOf(item);
-    const count = Math.min(await this.episodeCount(slug, 0), this.maxMovies);
-    const numbers: number[] = [];
-    for (let k = 1; k <= count; k++) numbers.push(k);
+  /**
+   * Movies/OVAs on a show's "Filme" tab, in page order. The table shows each
+   * entry's original title with a "[Movie]" / "[OVA]" tag, and that title is
+   * what AniList's English title corresponds to (the bold one is German).
+   */
+  async movieList(slug: string): Promise<{ number: number; title: string; tag: string }[]> {
+    const page = await this.fetchText(`${this.base}/anime/${slug}/staffel-0`);
+    const numbers = this.episodeNumbers(slug, 0, page).slice(0, this.maxMovies);
 
-    const names = await Promise.all(numbers.map((k: number) => this.movieTitle(slug, k)));
-    console.log("aniworld search: " + slug + " has " + count + " movie/OVA entries, titles=" + JSON.stringify(names));
+    // The tagged titles line up with the episode links one to one; if they
+    // don't, read each entry's own page instead.
+    const labels = this.taggedTitles(page);
+    const useLabels = labels.length === numbers.length;
+    const titles = await Promise.all(
+      numbers.map((n: number, i: number) => (useLabels ? Promise.resolve(labels[i].title) : this.movieTitle(slug, n)))
+    );
 
-    return numbers.map((k: number, i: number) => {
-      const name = names[i];
-      const title = withShowName
-        ? name ? `${item.name} - ${name} (Film ${k})` : `${item.name} (Film ${k})`
-        : name || `${item.name} Film ${k}`;
-      return this.makeResult(item, dub, { movie: k, title });
+    const movies = numbers.map((n: number, i: number) => ({
+      number: n,
+      title: titles[i],
+      tag: useLabels ? labels[i].tag : "",
+    }));
+    console.log(
+      "aniworld search: " + slug + " has " + movies.length + " movie/OVA entries: " +
+        JSON.stringify(movies.map((m) => (m.tag ? "[" + m.tag + "] " : "") + m.title))
+    );
+    return movies;
+  }
+
+  /**
+   * Titles that end in a "[Movie]", "[OVA]" or "[Special]" tag, in page order.
+   * Works on the page's text nodes, so it doesn't depend on the markup.
+   */
+  taggedTitles(html: string): { title: string; tag: string }[] {
+    const nodes = html
+      .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+      .split(/<[^>]+>/)
+      .map((text: string) => this.decodeEntities(text).replace(/\s+/g, " ").trim())
+      .filter((text: string) => text.length > 0);
+
+    let found: { title: string; tag: string }[] = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const m = nodes[i].match(/^(.*?)\s*\[(Movie|OVA|Special)\]$/i);
+      if (!m) continue;
+      const title = m[1] || (i > 0 ? nodes[i - 1] : ""); // the tag may sit in its own element
+      if (!title) continue;
+      const tag = m[2].toUpperCase() === "OVA" ? "OVA" : m[2].charAt(0).toUpperCase() + m[2].slice(1).toLowerCase();
+      found.push({ title, tag });
+    }
+
+    // A responsive layout can repeat the whole table; keep one copy.
+    const half = found.length / 2;
+    if (found.length > 1 && found.length % 2 === 0) {
+      const same = found.slice(0, half).every((f, i) => f.title === found[half + i].title);
+      if (same) found = found.slice(0, half);
+    }
+    return found;
+  }
+
+  /**
+   * Narrow a show's movies/OVAs down to the one Seanime means: an entry whose
+   * title equals one of the media's titles, else the entries of the same kind
+   * (MOVIE -> "[Movie]", OVA -> "[OVA]"), else all of them.
+   */
+  pickMovies(
+    movies: { number: number; title: string; tag: string }[],
+    titles: string[],
+    format: string
+  ): { number: number; title: string; tag: string }[] {
+    const wanted = titles.map((t: string) => this.normalizeTitle(t)).filter((t: string) => t.length > 0);
+    const matches = movies.filter((m) => {
+      const own = this.normalizeTitle(m.title);
+      if (!own) return false;
+      return wanted.some((w: string) => w === own || (Math.min(w.length, own.length) >= 12 && (w.indexOf(own) !== -1 || own.indexOf(w) !== -1)));
     });
+    if (matches.length > 0) return matches;
+
+    const kinds: { [k: string]: string[] } = { MOVIE: ["movie"], OVA: ["ova", "special"], SPECIAL: ["special", "ova"] };
+    const kind = kinds[format] || [];
+    const sameKind = movies.filter((m) => kind.indexOf(m.tag.toLowerCase()) !== -1);
+    return sameKind.length > 0 ? sameKind : movies;
+  }
+
+  /** A movie/OVA as a search result. */
+  movieResult(item: any, movie: { number: number; title: string; tag: string }, dub: boolean, manual: boolean): SearchResult {
+    const label = `${movie.tag || "Film"} ${movie.number}`;
+    let title: string;
+    if (manual) title = movie.title ? `${item.name} - ${movie.title} (${label})` : `${item.name} (${label})`;
+    else title = movie.title || `${item.name} ${label}`;
+    return this.makeResult(item, dub, { movie: movie.number, title });
+  }
+
+  /** Lower-case letters and digits only, so "God’s" and "God's" compare equal. */
+  normalizeTitle(title: string): string {
+    return String(title || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  }
+
+  decodeEntities(text: string): string {
+    return text
+      .replace(/&amp;/g, "&")
+      .replace(/&#0?39;|&apos;|&rsquo;/g, "'")
+      .replace(/&quot;/g, '"');
   }
 
   /** Best-effort title of one movie/OVA ("" when it can't be read). */
@@ -240,10 +327,7 @@ class Provider {
     const raw = inHeading ? inHeading[1] : afterHeading ? afterHeading[1] : "";
     if (!raw) return "";
 
-    const title = raw
-      .replace(/&amp;/g, "&")
-      .replace(/&#0?39;|&apos;/g, "'")
-      .replace(/&quot;/g, '"')
+    const title = this.decodeEntities(raw)
       .replace(/\s+/g, " ")
       .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
       .trim();
