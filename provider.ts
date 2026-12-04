@@ -52,7 +52,7 @@ class Provider {
     // Movies and OVAs live under "staffel-0" (the "Filme" tab) on AniWorld.
     const format = media && media.format ? String(media.format).toUpperCase() : "";
     const isMovieMedia =
-      /\bmovie\b/i.test(query.query) || format === "MOVIE" || format === "OVA" || format === "SPECIAL";
+      /\bmovie\b/i.test(query.query) || format === "MOVIE" || format === "OVA" || format === "SPECIAL" || format === "ONA";
 
     const term = this.stripSeasonMarkers(query.query).replace(/\bmovie\b/i, "").trim() || query.query;
 
@@ -81,15 +81,22 @@ class Provider {
         const nums = await this.seasonNumbers(slug);
         if (nums.indexOf(0) === -1) return [single(item)];
         const list = await this.movieList(slug);
-        const movies = this.pickMovies(list, titles, format);
+        const movies = this.pickMovies(list, titles, format, item.name);
+        const matched = this.hasTitleMatch(list, titles, item.name);
+
+        // An ONA that is really a series: no film entry matches, so use the
+        // normal (season) result.
+        if (format === "ONA" && !matched) return [single(item)];
 
         // Seanime sometimes bundles several AniWorld entries into one media
-        // (e.g. "BONUS STAGE" = OVA 4 + OVA 5, 2 episodes). When no title
-        // matched and the media has N > 1 episodes, offer runs of N
-        // consecutive same-kind entries, newest first, named like the media.
+        // (e.g. "BONUS STAGE" = OVA 4 + OVA 5, "Do-or-Die Training" = (1) + (2)).
+        // With N > 1 episodes: group the N consecutive matching entries, or, if
+        // no title matched, offer runs of N same-kind entries, newest first.
         const total = media.episodeCount ? Number(media.episodeCount) : 0;
-        if (total > 1 && !this.hasTitleMatch(list, titles)) {
-          const runs = this.groupRuns(movies, total);
+        if (total > 1) {
+          const runs = matched
+            ? this.groupRuns(movies, Math.min(total, movies.length))
+            : this.groupRuns(movies, total);
           if (runs.length > 0) {
             const name = media.englishTitle || media.romajiTitle || query.query;
             return runs.map((run) => this.makeResult(item, dub, { movie: run.map((m) => m.number), title: name }));
@@ -281,23 +288,33 @@ class Provider {
 
     let cursor = nodes.findIndex((t: string) => /^titel$/i.test(t));
     if (cursor < 0) cursor = 0;
+    const junk = /^(hoster|dub|sub|titel|sprache|wo anschauen|#)$/i;
     const rows: { title: string; tag: string }[] = [];
     for (const n of numbers) {
       let i = -1;
-      for (let j = cursor; j < nodes.length - 2; j++) {
+      for (let j = cursor; j < nodes.length - 1; j++) {
         if (nodes[j] === String(n)) { i = j; break; }
       }
       if (i < 0) return null;
-      const original = nodes[i + 2];
-      if (/^(hoster|dub|sub)$/i.test(original) || /^\d+$/.test(original)) return null;
-      const tagMatch = original.match(/\[(Movie|OVA|Special)\]\s*$/i);
-      const tag = tagMatch ? tagMatch[1].charAt(0).toUpperCase() + tagMatch[1].slice(1).toLowerCase() : "";
+
+      // Text of this row: everything up to the next row's number. A row has a
+      // German title and an original title, but some rows only have the latter.
+      const texts: string[] = [];
+      for (let j = i + 1; j < nodes.length && j <= i + 5; j++) {
+        if (nodes[j] === String(n + 1) || /^\d+$/.test(nodes[j])) break;
+        if (!junk.test(nodes[j])) texts.push(nodes[j]);
+      }
+      if (texts.length === 0) return null;
+      const original = texts.length >= 2 ? texts[1] : texts[0];
+
+      const tagMatch = original.match(/\[(Movie|OVA|Special)\d*[^\]]*\]\s*$/i);
+      const tag = tagMatch ? (tagMatch[1].toUpperCase() === "OVA" ? "OVA" : tagMatch[1].charAt(0).toUpperCase() + tagMatch[1].slice(1).toLowerCase()) : "";
       const title = original
-        .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
+        .replace(/\s*\[(?:Movie|OVA|Special)\d*[^\]]*\]\s*$/i, "")
         .replace(/\s*\[(?:Episode\s*[\d.]+|S\d+E[\d.]+)\]\s*$/i, "")
         .trim();
-      rows.push({ title, tag: tag === "Ova" ? "OVA" : tag });
-      cursor = i + 3;
+      rows.push({ title, tag });
+      cursor = i + 1;
     }
     return rows;
   }
@@ -332,37 +349,85 @@ class Provider {
     return found;
   }
 
+  /** Words that carry no meaning for matching titles. */
+  titleWords(title: string, drop: string[] = []): string[] {
+    const stop = ["the", "a", "an", "of", "and", "movie", "film", "ova", "oad", "ona", "special", "part", "episode", "no", "wo", "ni", "wa", "ga", "to"];
+    return String(title || "")
+      .toLowerCase()
+      .replace(/['’`]/g, "")
+      .split(/[^a-z0-9]+/)
+      .filter((w: string) => w.length > 0 && stop.indexOf(w) === -1 && drop.indexOf(w) === -1);
+  }
+
   /**
-   * Narrow a show's movies/OVAs down to the one Seanime means: an entry whose
-   * title equals one of the media's titles, else the entries of the same kind
-   * (MOVIE -> "[Movie]", OVA -> "[OVA]"), else all of them.
+   * How well an entry's title fits one of the media's titles (0..1): the share
+   * of the shorter title's words found in the other, ignoring the show's own
+   * name. "Make It! Do-or-Die Survival Training (1)" fits
+   * "My Hero Academia: Make It! Do-or-Die Survival Training" fully.
+   */
+  titleScore(entry: string, titles: string[], showName: string): number {
+    const drop = this.titleWords(showName);
+    const own = this.titleWords(entry, drop);
+    if (own.length === 0) return 0;
+    let best = 0;
+    for (const title of titles) {
+      const other = this.titleWords(title, drop);
+      if (other.length === 0) continue;
+      const shared = own.filter((w: string) => other.indexOf(w) !== -1).length;
+      const enough = shared >= 2 || (shared === 1 && (own.length === 1 || other.length === 1) && own.join("").length >= 3);
+      if (!enough) continue;
+      best = Math.max(best, shared / Math.min(own.length, other.length));
+    }
+    return best >= 0.75 ? best : 0;
+  }
+
+  /** Entries whose title fits the media (best fits only; same kind preferred). */
+  titleMatches(
+    movies: { number: number; title: string; tag: string }[],
+    titles: string[],
+    format: string,
+    showName = ""
+  ): { number: number; title: string; tag: string }[] {
+    const scored = movies.map((m) => ({ m, score: this.titleScore(m.title, titles, showName) })).filter((x) => x.score > 0);
+    if (scored.length === 0) return [];
+    const kind = this.kindTags(format);
+    const sameKind = scored.filter((x) => kind.indexOf(x.m.tag.toLowerCase()) !== -1);
+    const pool = sameKind.length > 0 ? sameKind : scored;
+    const top = Math.max(...pool.map((x) => x.score));
+    return pool.filter((x) => x.score >= top - 0.2).map((x) => x.m);
+  }
+
+  /** AniList format -> the AniWorld tags it corresponds to. */
+  kindTags(format: string): string[] {
+    const kinds: { [k: string]: string[] } = {
+      MOVIE: ["movie"],
+      OVA: ["ova", "special"],
+      SPECIAL: ["special", "ova"],
+      ONA: ["ova", "special"],
+    };
+    return kinds[format] || [];
+  }
+
+  /**
+   * Narrow a show's movies/OVAs down to the ones Seanime means: entries whose
+   * title fits, else the entries of the same kind, else all of them.
    */
   pickMovies(
     movies: { number: number; title: string; tag: string }[],
     titles: string[],
-    format: string
+    format: string,
+    showName = ""
   ): { number: number; title: string; tag: string }[] {
-    const wanted = titles.map((t: string) => this.normalizeTitle(t)).filter((t: string) => t.length > 0);
-    const matches = movies.filter((m) => {
-      const own = this.normalizeTitle(m.title);
-      if (!own) return false;
-      return wanted.some((w: string) => w === own || (Math.min(w.length, own.length) >= 8 && (w.indexOf(own) !== -1 || own.indexOf(w) !== -1)));
-    });
+    const matches = this.titleMatches(movies, titles, format, showName);
     if (matches.length > 0) return matches;
-
-    const kinds: { [k: string]: string[] } = { MOVIE: ["movie"], OVA: ["ova", "special"], SPECIAL: ["special", "ova"] };
-    const kind = kinds[format] || [];
+    const kind = this.kindTags(format);
     const sameKind = movies.filter((m) => kind.indexOf(m.tag.toLowerCase()) !== -1);
     return sameKind.length > 0 ? sameKind : movies;
   }
 
-  /** True when some entry's title equals/contains one of the media's titles. */
-  hasTitleMatch(movies: { number: number; title: string; tag: string }[], titles: string[]): boolean {
-    return this.pickMovies(movies, titles, "").length < movies.length ||
-      movies.some((m) => {
-        const own = this.normalizeTitle(m.title);
-        return own.length > 0 && titles.some((t: string) => this.normalizeTitle(t) === own);
-      });
+  /** True when some entry's title fits the media. */
+  hasTitleMatch(movies: { number: number; title: string; tag: string }[], titles: string[], showName = ""): boolean {
+    return this.titleMatches(movies, titles, "", showName).length > 0;
   }
 
   /**
@@ -371,6 +436,7 @@ class Provider {
    */
   groupRuns<T extends { number: number }>(movies: T[], size: number): T[][] {
     const runs: T[][] = [];
+    if (size < 1) return runs;
     let end = movies.length;
     while (end - size >= 0) {
       const run = movies.slice(end - size, end);
