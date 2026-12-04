@@ -80,7 +80,21 @@ class Provider {
       return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
         const nums = await this.seasonNumbers(slug);
         if (nums.indexOf(0) === -1) return [single(item)];
-        const movies = this.pickMovies(await this.movieList(slug), titles, format);
+        const list = await this.movieList(slug);
+        const movies = this.pickMovies(list, titles, format);
+
+        // Seanime sometimes bundles several AniWorld entries into one media
+        // (e.g. "BONUS STAGE" = OVA 4 + OVA 5, 2 episodes). When no title
+        // matched and the media has N > 1 episodes, offer runs of N
+        // consecutive same-kind entries, newest first, named like the media.
+        const total = media.episodeCount ? Number(media.episodeCount) : 0;
+        if (total > 1 && !this.hasTitleMatch(list, titles)) {
+          const runs = this.groupRuns(movies, total);
+          if (runs.length > 0) {
+            const name = media.englishTitle || media.romajiTitle || query.query;
+            return runs.map((run) => this.makeResult(item, dub, { movie: run.map((m) => m.number), title: name }));
+          }
+        }
         return movies.map((movie) => this.movieResult(item, movie, dub, false));
       });
     }
@@ -303,6 +317,36 @@ class Provider {
     return sameKind.length > 0 ? sameKind : movies;
   }
 
+  /** True when some entry's title equals/contains one of the media's titles. */
+  hasTitleMatch(movies: { number: number; title: string; tag: string }[], titles: string[]): boolean {
+    return this.pickMovies(movies, titles, "").length < movies.length ||
+      movies.some((m) => {
+        const own = this.normalizeTitle(m.title);
+        return own.length > 0 && titles.some((t: string) => this.normalizeTitle(t) === own);
+      });
+  }
+
+  /**
+   * Split entries into non-overlapping runs of `size` consecutive numbers,
+   * starting from the last entry (newest releases first).
+   */
+  groupRuns<T extends { number: number }>(movies: T[], size: number): T[][] {
+    const runs: T[][] = [];
+    let end = movies.length;
+    while (end - size >= 0) {
+      const run = movies.slice(end - size, end);
+      let consecutive = true;
+      for (let i = 1; i < run.length; i++) if (run[i].number !== run[i - 1].number + 1) consecutive = false;
+      if (consecutive) {
+        runs.push(run);
+        end -= size;
+      } else {
+        end -= 1;
+      }
+    }
+    return runs;
+  }
+
   /** A movie/OVA as a search result. */
   movieResult(item: any, movie: { number: number; title: string; tag: string }, dub: boolean, manual: boolean): SearchResult {
     const label = `${movie.tag || "Film"} ${movie.number}`;
@@ -372,12 +416,14 @@ class Provider {
   }
 
   /** Build one search result; the id encodes season/movie/dub for findEpisodes. */
-  makeResult(item: any, dub: boolean, opts: { season?: number; movie?: number; title?: string }): SearchResult {
+  makeResult(item: any, dub: boolean, opts: { season?: number; movie?: number | number[]; title?: string }): SearchResult {
     let id = this.slugOf(item);
     let url = `${this.base}${item.url}`;
-    if (opts.movie) {
-      id += `|movie:${opts.movie}`;
-      url += `/staffel-0/episode-${opts.movie}`;
+    const movies = Array.isArray(opts.movie) ? opts.movie : opts.movie ? [opts.movie] : [];
+    if (movies.length > 0) {
+      // "movie:4" for one entry, "movie:4-5" for a run of consecutive entries
+      id += `|movie:${movies.length > 1 ? `${movies[0]}-${movies[movies.length - 1]}` : movies[0]}`;
+      url += `/staffel-0/episode-${movies[0]}`;
     } else if (opts.season) {
       id += `|season:${opts.season}`;
       url += `/staffel-${opts.season}`;
@@ -483,19 +529,17 @@ class Provider {
   // =============================================================== episodes
 
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
-    const { slug, dub, season, movie, legacyMovie } = this.parseId(id);
+    const { slug, dub, season, movies, legacyMovie } = this.parseId(id);
     const dubSuffix = dub ? "|dub" : "";
 
-    // A single movie/OVA from the "Filme" tab: Seanime expects one episode.
-    if (movie) {
-      return [
-        {
-          id: `${slug}/staffel-0/episode-${movie}${dubSuffix}`,
-          title: `Film ${movie}`,
-          number: 1,
-          url: this.episodeUrl(slug, 0, movie),
-        },
-      ];
+    // Movie/OVA entries from the "Filme" tab: one episode each, numbered 1..N.
+    if (movies.length > 0) {
+      return movies.map((k: number, i: number) => ({
+        id: `${slug}/staffel-0/episode-${k}${dubSuffix}`,
+        title: movies.length > 1 ? `Episode ${i + 1} (Film ${k})` : `Film ${k}`,
+        number: i + 1,
+        url: this.episodeUrl(slug, 0, k),
+      }));
     }
 
     // (An old id without a movie index lists the whole "Filme" tab.)
@@ -523,8 +567,18 @@ class Provider {
     }));
   }
 
+  /** "4" -> [4], "4-5" -> [4, 5]. */
+  parseRange(text: string): number[] {
+    const [a, b] = String(text).split("-").map((n: string) => parseInt(n, 10));
+    const start = a || 1;
+    const end = b && b >= start ? Math.min(b, start + 49) : start;
+    const out: number[] = [];
+    for (let n = start; n <= end; n++) out.push(n);
+    return out;
+  }
+
   /** Split an id made by makeResult() back into its parts. */
-  parseId(id: string): { slug: string; dub: boolean; season: number; movie: number; legacyMovie: boolean } {
+  parseId(id: string): { slug: string; dub: boolean; season: number; movies: number[]; legacyMovie: boolean } {
     const parts = id.split("|");
     const seasonPart = parts.find((p: string) => p.startsWith("season:"));
     const moviePart = parts.find((p: string) => p.startsWith("movie:"));
@@ -532,7 +586,7 @@ class Provider {
       slug: parts[0],
       dub: parts.indexOf("dub") !== -1,
       season: seasonPart ? parseInt(seasonPart.split(":")[1], 10) || 1 : 1,
-      movie: moviePart ? parseInt(moviePart.split(":")[1], 10) || 1 : 0,
+      movies: moviePart ? this.parseRange(moviePart.split(":")[1]) : [],
       legacyMovie: parts.indexOf("movie") !== -1,
     };
   }
