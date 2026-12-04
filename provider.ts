@@ -1,8 +1,34 @@
 /// <reference path="./online-streaming-provider.d.ts" />
 /// <reference path="./core.d.ts" />
 
+/**
+ * AniWorld (aniworld.to) online streaming provider for Seanime.
+ *
+ * Site layout:
+ *   /anime/<slug>                           show page (season tabs)
+ *   /anime/<slug>/staffel-N                 season N, episodes restart at 1
+ *   /anime/<slug>/staffel-0                 the "Filme" tab: movies and OVAs
+ *   /anime/<slug>/staffel-N/episode-M       episode page with the hoster buttons
+ *
+ * Search result ids carry what findEpisodes needs, separated by "|":
+ *   <slug>                    season 1
+ *   <slug>|season:N           season N
+ *   <slug>|movie:K            movie/OVA number K from the "Filme" tab
+ *   ... plus "|dub" for the German dub
+ */
 class Provider {
   base: string = "https://aniworld.to";
+  userAgent: string =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+  // Expanding a show into seasons/movies costs extra requests, so only the
+  // first few search results get that treatment.
+  manualLookupLimit: number = 5;
+  autoLookupLimit: number = 3;
+  maxMovies: number = 15;
+
+  // The <script type="application/json"> block holding VOE's packed stream data.
+  voePayloadRe: RegExp = /<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i;
 
   getSettings(): Settings {
     return {
@@ -11,158 +37,101 @@ class Provider {
     };
   }
 
+  // ================================================================== search
+
   async search(query: SearchOptions): Promise<SearchResult[]> {
-    // Collect every title Seanime knows for this media, the season marker
-    // ("II", "2nd Season", ...) is often only in one of them.
-    const titles: string[] = [query.query];
     const media: any = (query as any).media;
-    if (media) {
-      if (media.englishTitle) titles.push(media.englishTitle);
-      if (media.romajiTitle) titles.push(media.romajiTitle);
-      if (Array.isArray(media.synonyms)) {
-        for (const s of media.synonyms) if (s) titles.push(s);
-      }
-    }
+    const dub = !!query.dub;
 
-    let season = 0;
-    for (const t of titles) {
-      season = this.detectSeason(t);
-      if (season) break;
-    }
+    // Every title Seanime knows for this media: the season marker ("II",
+    // "2nd Season", ...) is often only in one of them. A manual search has no
+    // media, so then only the typed text is available.
+    const titles = this.collectTitles(query.query, media);
+    const season = this.firstSeason(titles);
 
-    const movieMatch = query.query.match(/\bmovie\b/i);
-    const fmt = media && media.format ? String(media.format).toUpperCase() : "";
     // Movies and OVAs live under "staffel-0" (the "Filme" tab) on AniWorld.
-    const isMovieMedia = !!movieMatch || fmt === "MOVIE" || fmt === "OVA" || fmt === "SPECIAL";
+    const format = media && media.format ? String(media.format).toUpperCase() : "";
+    const isMovieMedia =
+      /\bmovie\b/i.test(query.query) || format === "MOVIE" || format === "OVA" || format === "SPECIAL";
 
-    const cleanQuery =
-      this.stripSeasonMarkers(query.query).replace(/\bmovie\b/i, "").trim() || query.query;
-
-    const suffix = (season ? `|season:${season}` : "") + (query.dub ? "|dub" : "");
+    const term = this.stripSeasonMarkers(query.query).replace(/\bmovie\b/i, "").trim() || query.query;
 
     console.log("aniworld search: titles seen=" + JSON.stringify(titles));
-    console.log("aniworld search: query=" + JSON.stringify(query.query) + " -> term=" + JSON.stringify(cleanQuery) + ", detected season=" + (season || "none") + ", movie/ova=" + isMovieMedia + ", id suffix=" + JSON.stringify(suffix));
+    console.log(
+      "aniworld search: query=" + JSON.stringify(query.query) + " -> term=" + JSON.stringify(term) +
+        ", detected season=" + (season || "none") + ", movie/ova=" + isMovieMedia + ", dub=" + dub
+    );
 
-    let shows: any[] = await this.suggestShows(cleanQuery);
-    if (shows.length === 0 && isMovieMedia) {
-      // Movie titles rarely match the show name; retry with the part before ":" or "-".
-      const shortTerm = cleanQuery.split(/\s*[:\-–]\s*/)[0].trim();
-      if (shortTerm && shortTerm !== cleanQuery) {
-        console.log("aniworld search: no results, retrying with " + JSON.stringify(shortTerm));
-        shows = await this.suggestShows(shortTerm);
-      }
-    }
+    const shows = await this.findShows(term, isMovieMedia);
+    const single = (item: any) => this.makeResult(item, dub, season ? { season } : {});
 
-    const subOrDub = query.dub ? "dub" : "sub";
-    const single = (item: any) => ({
-      id: item.url.replace("/anime/", "") + suffix,
-      title: item.name,
-      url: `${this.base}${item.url}`,
-      subOrDub,
-    });
-
-    // A manual search in Seanime carries no media info and no season marker,
-    // so every result would map to season 1. Offer one entry per season,
-    // plus one per movie/OVA ("Filme" tab), instead.
+    // Manual search: Seanime sends no media info and the text has no season
+    // marker, so every result would map to season 1. Offer one entry per
+    // season plus one per movie/OVA instead.
     if (!season && titles.length === 1) {
-      const out: any[] = [];
-      for (let i = 0; i < shows.length; i++) {
-        const item = shows[i];
-        if (i >= 5) {
-          out.push(single(item));
-          continue;
-        }
-        const slug = item.url.replace("/anime/", "");
-        const nums = await this.seasonNumbers(slug);
-        const seasons = nums.filter((n: number) => n > 0);
-        const hasMovies = nums.indexOf(0) !== -1;
-        if (seasons.length > 1) {
-          for (const n of seasons) {
-            out.push({
-              id: `${slug}|season:${n}` + (query.dub ? "|dub" : ""),
-              title: `${item.name} (Staffel ${n})`,
-              url: `${this.base}${item.url}/staffel-${n}`,
-              subOrDub,
-            });
-          }
-        } else if (seasons.length === 1 || !hasMovies) {
-          out.push(single(item));
-        }
-        if (hasMovies) {
-          const movies = await this.movieEntries(item, true, query.dub);
-          for (const mv of movies) out.push(mv);
-        }
-      }
-      return out;
+      return this.expandShows(shows, this.manualLookupLimit, single, (item, slug) =>
+        this.manualEntries(item, slug, dub, single)
+      );
     }
 
-    // Auto flow for a movie/OVA media: offer the show's films so Seanime can
-    // match by title.
+    // Automatic match for a movie/OVA media: offer the show's films so Seanime
+    // can match by title.
     if (isMovieMedia && media && !season) {
-      const out: any[] = [];
-      for (let i = 0; i < shows.length; i++) {
-        const item = shows[i];
-        if (i >= 3) {
-          out.push(single(item));
-          continue;
-        }
-        const slug = item.url.replace("/anime/", "");
+      return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
         const nums = await this.seasonNumbers(slug);
-        if (nums.indexOf(0) === -1) {
-          out.push(single(item));
-          continue;
-        }
-        const movies = await this.movieEntries(item, false, query.dub);
-        for (const mv of movies) out.push(mv);
-      }
-      return out;
+        return nums.indexOf(0) === -1 ? [single(item)] : this.movieEntries(item, false, dub);
+      });
     }
 
-    // Auto flow, but no title carries a season marker (e.g. "...: The Final Season"):
-    // pick the AniWorld season whose episode count equals the media's episode count.
-    const epCount = media && media.episodeCount ? Number(media.episodeCount) : 0;
-    if (!season && epCount > 1 && !isMovieMedia) {
-      const picked: any[] = [];
-      for (let i = 0; i < shows.length; i++) {
-        const item = shows[i];
-        if (i >= 3) {
-          picked.push(single(item));
-          continue;
-        }
-        const slug = item.url.replace("/anime/", "");
-        const nums = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
-        let chosen = 0;
-        if (nums.length > 1) {
-          for (const n of nums) {
-            const c = await this.episodeCount(slug, n);
-            console.log("aniworld search: " + slug + " staffel-" + n + " has " + c + " episodes (media has " + epCount + ")");
-            if (c === epCount) {
-              chosen = n;
-              break;
-            }
-          }
-        }
-        if (chosen > 1) {
-          picked.push({
-            id: `${slug}|season:${chosen}` + (query.dub ? "|dub" : ""),
-            title: item.name,
-            url: `${this.base}${item.url}/staffel-${chosen}`,
-            subOrDub,
-          });
-        } else {
-          picked.push(single(item));
-        }
-      }
-      return picked;
+    // Automatic match without any season marker (e.g. "...: The Final Season"):
+    // pick the AniWorld season whose episode count equals the media's.
+    const episodeTotal = media && media.episodeCount ? Number(media.episodeCount) : 0;
+    if (!season && episodeTotal > 1 && !isMovieMedia) {
+      return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
+        const chosen = await this.seasonByEpisodeCount(slug, episodeTotal);
+        return [chosen > 1 ? this.makeResult(item, dub, { season: chosen }) : single(item)];
+      });
     }
 
     return shows.map(single);
   }
 
-  // Raw show list from AniWorld's suggest API ([] on any failure).
+  /** The typed query plus every title of the media. */
+  collectTitles(text: string, media: any): string[] {
+    const titles: string[] = [text];
+    if (media) {
+      if (media.englishTitle) titles.push(media.englishTitle);
+      if (media.romajiTitle) titles.push(media.romajiTitle);
+      if (Array.isArray(media.synonyms)) {
+        for (const synonym of media.synonyms) if (synonym) titles.push(synonym);
+      }
+    }
+    return titles;
+  }
+
+  /** First season number found in any of the titles, or 0. */
+  firstSeason(titles: string[]): number {
+    for (const title of titles) {
+      const season = this.detectSeason(title);
+      if (season) return season;
+    }
+    return 0;
+  }
+
+  /** Search AniWorld; movie titles rarely match the show name, so retry shorter. */
+  async findShows(term: string, isMovieMedia: boolean): Promise<any[]> {
+    const shows = await this.suggestShows(term);
+    if (shows.length > 0 || !isMovieMedia) return shows;
+
+    const shortTerm = term.split(/\s*[:\-–]\s*/)[0].trim();
+    if (!shortTerm || shortTerm === term) return shows;
+    console.log("aniworld search: no results, retrying with " + JSON.stringify(shortTerm));
+    return this.suggestShows(shortTerm);
+  }
+
+  /** Raw show list from AniWorld's suggest API ([] on any failure). */
   async suggestShows(term: string): Promise<any[]> {
-    const url = `${this.base}/api/search/suggest?term=${encodeURIComponent(term)}`;
-    const res = await fetch(url, {
+    const res = await fetch(`${this.base}/api/search/suggest?term=${encodeURIComponent(term)}`, {
       headers: {
         "Accept": "application/json",
         "X-Requested-With": "XMLHttpRequest",
@@ -191,93 +160,137 @@ class Provider {
     return data.shows.filter((item: any) => item.url && item.url.indexOf("/anime/") === 0);
   }
 
-  // One search result per movie/OVA on a show's "Filme" tab (staffel-0).
-  async movieEntries(item: any, withShowName: boolean, dub: boolean): Promise<any[]> {
-    const slug = item.url.replace("/anime/", "");
-    const count = Math.min(await this.episodeCount(slug, 0), 15);
-    const indexes: number[] = [];
-    for (let k = 1; k <= count; k++) indexes.push(k);
-    const names = await Promise.all(indexes.map((k: number) => this.movieTitle(slug, k)));
-    console.log("aniworld search: " + slug + " has " + count + " movie/OVA entries");
-    return indexes.map((k: number, i: number) => {
+  /** Turn each show into results; only the first `limit` shows are expanded. */
+  async expandShows(
+    shows: any[],
+    limit: number,
+    single: (item: any) => SearchResult,
+    expand: (item: any, slug: string) => Promise<SearchResult[]>
+  ): Promise<SearchResult[]> {
+    const results: SearchResult[] = [];
+    for (let i = 0; i < shows.length; i++) {
+      if (i >= limit) {
+        results.push(single(shows[i]));
+        continue;
+      }
+      const expanded = await expand(shows[i], this.slugOf(shows[i]));
+      for (const result of expanded) results.push(result);
+    }
+    return results;
+  }
+
+  /** Manual search entries for one show: its seasons, then its movies/OVAs. */
+  async manualEntries(
+    item: any,
+    slug: string,
+    dub: boolean,
+    single: (item: any) => SearchResult
+  ): Promise<SearchResult[]> {
+    const nums = await this.seasonNumbers(slug);
+    const seasons = nums.filter((n: number) => n > 0);
+    const hasMovies = nums.indexOf(0) !== -1;
+
+    const results: SearchResult[] = [];
+    if (seasons.length > 1) {
+      for (const n of seasons) {
+        results.push(this.makeResult(item, dub, { season: n, title: `${item.name} (Staffel ${n})` }));
+      }
+    } else if (seasons.length === 1 || !hasMovies) {
+      results.push(single(item));
+    }
+
+    if (hasMovies) {
+      for (const movie of await this.movieEntries(item, true, dub)) results.push(movie);
+    }
+    return results;
+  }
+
+  /** One search result per movie/OVA on a show's "Filme" tab. */
+  async movieEntries(item: any, withShowName: boolean, dub: boolean): Promise<SearchResult[]> {
+    const slug = this.slugOf(item);
+    const count = Math.min(await this.episodeCount(slug, 0), this.maxMovies);
+    const numbers: number[] = [];
+    for (let k = 1; k <= count; k++) numbers.push(k);
+
+    const names = await Promise.all(numbers.map((k: number) => this.movieTitle(slug, k)));
+    console.log("aniworld search: " + slug + " has " + count + " movie/OVA entries, titles=" + JSON.stringify(names));
+
+    return numbers.map((k: number, i: number) => {
       const name = names[i];
-      let title: string;
-      if (withShowName) title = name ? `${item.name} - ${name} (Film ${k})` : `${item.name} (Film ${k})`;
-      else title = name || `${item.name} Film ${k}`;
-      return {
-        id: `${slug}|movie:${k}` + (dub ? "|dub" : ""),
-        title,
-        url: `${this.base}${item.url}/staffel-0/episode-${k}`,
-        subOrDub: dub ? "dub" : "sub",
-      };
+      const title = withShowName
+        ? name ? `${item.name} - ${name} (Film ${k})` : `${item.name} (Film ${k})`
+        : name || `${item.name} Film ${k}`;
+      return this.makeResult(item, dub, { movie: k, title });
     });
   }
 
-  // Best-effort title of one movie/OVA ("" when it can't be read).
+  /** Best-effort title of one movie/OVA ("" when it can't be read). */
   async movieTitle(slug: string, k: number): Promise<string> {
-    try {
-      const r = await fetch(`${this.base}/anime/${slug}/staffel-0/episode-${k}`, { headers: { "Referer": `${this.base}/` } });
-      const page = await r.text();
-      const m = page.match(/<h1[^>]*>[\s\S]*?<\/h1>\s*(?:<[^>]+>\s*)*([^<\s][^<]*)/i);
-      if (!m) return "";
-      let t = m[1]
-        .replace(/&amp;/g, "&")
-        .replace(/&#0?39;|&apos;/g, "'")
-        .replace(/&quot;/g, '"')
-        .replace(/\s+/g, " ")
-        .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
-        .trim();
-      if (t.length < 2 || t.length > 200 || /staffel|episode/i.test(t)) return "";
-      return t;
-    } catch (e) {
-      return "";
-    }
+    const page = await this.fetchText(this.episodeUrl(slug, 0, k));
+    const h1 = page.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    if (!h1) return "";
+
+    // Some pages put the title inside the heading ("... · Episode 2 Choker Game"),
+    // others in the first text after it.
+    const headingText = h1[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const inHeading = headingText.match(/Episode\s+\d+\s+(.+)$/i);
+    const afterHeading = page
+      .slice((h1.index || 0) + h1[0].length)
+      .match(/^\s*(?:<[^>]+>\s*)*([^<\s][^<]*)/);
+    const raw = inHeading ? inHeading[1] : afterHeading ? afterHeading[1] : "";
+    if (!raw) return "";
+
+    const title = raw
+      .replace(/&amp;/g, "&")
+      .replace(/&#0?39;|&apos;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/\s+/g, " ")
+      .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
+      .trim();
+    if (title.length < 2 || title.length > 200 || /staffel|episode/i.test(title)) return "";
+    // Page furniture that can follow the heading is not a title.
+    if (/^(hoster|audio|deutsch|englisch|japanisch|untertitel|synchron|sprache)\b/i.test(title)) return "";
+    return title;
   }
 
-  // Season numbers AniWorld lists for a show, ascending. 0 = the "Filme" tab (movies/OVAs).
-  async seasonNumbers(slug: string): Promise<number[]> {
-    const nums: number[] = [];
-    try {
-      const r = await fetch(`${this.base}/anime/${slug}`, { headers: { "Referer": `${this.base}/` } });
-      const page = await r.text();
-      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const re = new RegExp(`/anime/${esc}/staffel-(\\d+)`, "gi");
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(page)) !== null) {
-        const n = parseInt(m[1], 10);
-        if (n >= 0 && nums.indexOf(n) === -1) nums.push(n);
-      }
-      nums.sort((a, b) => a - b);
-    } catch (e) {
-      console.log("aniworld search: season lookup failed for " + slug);
+  /** The AniWorld season whose episode count equals `total` (0 if none). */
+  async seasonByEpisodeCount(slug: string, total: number): Promise<number> {
+    const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
+    if (seasons.length < 2) return 0;
+
+    for (const n of seasons) {
+      const count = await this.episodeCount(slug, n);
+      console.log("aniworld search: " + slug + " staffel-" + n + " has " + count + " episodes (media has " + total + ")");
+      if (count === total) return n;
     }
-    return nums;
+    return 0;
   }
 
-  // Number of distinct episodes on one AniWorld season page.
-  async episodeCount(slug: string, season: number): Promise<number> {
-    try {
-      const r = await fetch(`${this.base}/anime/${slug}/staffel-${season}`, { headers: { "Referer": `${this.base}/` } });
-      const page = await r.text();
-      const esc = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const re = new RegExp(`/anime/${esc}/staffel-${season}/episode-(\\d+)`, "gi");
-      const seen: { [k: string]: boolean } = {};
-      let count = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(page)) !== null) {
-        if (!seen[m[1]]) {
-          seen[m[1]] = true;
-          count++;
-        }
-      }
-      return count;
-    } catch (e) {
-      return 0;
+  /** Build one search result; the id encodes season/movie/dub for findEpisodes. */
+  makeResult(item: any, dub: boolean, opts: { season?: number; movie?: number; title?: string }): SearchResult {
+    let id = this.slugOf(item);
+    let url = `${this.base}${item.url}`;
+    if (opts.movie) {
+      id += `|movie:${opts.movie}`;
+      url += `/staffel-0/episode-${opts.movie}`;
+    } else if (opts.season) {
+      id += `|season:${opts.season}`;
+      url += `/staffel-${opts.season}`;
     }
+    if (dub) id += "|dub";
+    return { id, title: opts.title || item.name, url, subOrDub: dub ? "dub" : "sub" };
   }
 
-  // Returns the season number found in a title, or 0 if there is no marker.
-  // Handles: "Season 2", "2nd Season", "Second Season", "S2", trailing "II".."VI".
+  slugOf(item: any): string {
+    return String(item.url).replace("/anime/", "");
+  }
+
+  // ========================================================= season detection
+
+  /**
+   * Season number found in a title, or 0 if there is no marker.
+   * Handles "Season 2", "2nd Season", "Second Season", "S2" and trailing "II".."VI".
+   */
   detectSeason(title: string): number {
     const t = String(title || "");
     let m =
@@ -297,7 +310,7 @@ class Provider {
     return 0;
   }
 
-  // Removes the season marker so the site search finds the base show.
+  /** Removes the season marker so the site search finds the base show. */
   stripSeasonMarkers(title: string): string {
     return String(title || "")
       .replace(/\s*season\s*\d+/i, "")
@@ -308,30 +321,81 @@ class Provider {
       .trim();
   }
 
-  async findEpisodes(id: string): Promise<EpisodeDetails[]> {
-    const parts = id.split("|");
-    const slug = parts[0];
-    const isMovie = parts.includes("movie");
-    const seasonPart = parts.find((p: string) => p.startsWith("season:"));
-    const isDub = parts.includes("dub");
+  // ============================================================== site lookups
 
-    // A single movie/OVA from the "Filme" tab (staffel-0): Seanime expects one episode.
-    const moviePart = parts.find((p: string) => p.startsWith("movie:"));
-    if (moviePart) {
-      const k = parseInt(moviePart.split(":")[1], 10) || 1;
+  /** Season numbers AniWorld lists for a show, ascending. 0 = the "Filme" tab. */
+  async seasonNumbers(slug: string): Promise<number[]> {
+    const page = await this.fetchText(`${this.base}/anime/${slug}`);
+    const re = new RegExp(`/anime/${this.escapeRegExp(slug)}/staffel-(\\d+)`, "gi");
+
+    const nums: number[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(page)) !== null) {
+      const n = parseInt(m[1], 10);
+      if (nums.indexOf(n) === -1) nums.push(n);
+    }
+    return nums.sort((a, b) => a - b);
+  }
+
+  /** Number of distinct episodes on one season page. */
+  async episodeCount(slug: string, season: number): Promise<number> {
+    const page = await this.fetchText(`${this.base}/anime/${slug}/staffel-${season}`);
+    return this.episodeNumbers(slug, season, page).length;
+  }
+
+  /** Distinct episode numbers linked from a season page, ascending. */
+  episodeNumbers(slug: string, season: number, html: string): number[] {
+    const re = new RegExp(`/anime/${this.escapeRegExp(slug)}/staffel-${season}/episode-(\\d+)`, "gi");
+
+    const numbers: number[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+      const n = parseInt(m[1], 10);
+      if (numbers.indexOf(n) === -1) numbers.push(n);
+    }
+    return numbers.sort((a, b) => a - b);
+  }
+
+  /** GET a page of the site; "" if the request fails. */
+  async fetchText(url: string): Promise<string> {
+    try {
+      const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
+      return await res.text();
+    } catch (e) {
+      console.log("aniworld: request failed for " + url);
+      return "";
+    }
+  }
+
+  episodeUrl(slug: string, season: number, episode: number): string {
+    return `${this.base}/anime/${slug}/staffel-${season}/episode-${episode}`;
+  }
+
+  escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  // =============================================================== episodes
+
+  async findEpisodes(id: string): Promise<EpisodeDetails[]> {
+    const { slug, dub, season, movie, legacyMovie } = this.parseId(id);
+    const dubSuffix = dub ? "|dub" : "";
+
+    // A single movie/OVA from the "Filme" tab: Seanime expects one episode.
+    if (movie) {
       return [
         {
-          id: `${slug}/staffel-0/episode-${k}` + (isDub ? "|dub" : ""),
-          title: `Film ${k}`,
+          id: `${slug}/staffel-0/episode-${movie}${dubSuffix}`,
+          title: `Film ${movie}`,
           number: 1,
-          url: `${this.base}/anime/${slug}/staffel-0/episode-${k}`,
+          url: this.episodeUrl(slug, 0, movie),
         },
       ];
     }
 
-    // Legacy id without an index: list the whole "Filme" tab.
-    const season = isMovie ? "0" : seasonPart ? seasonPart.split(":")[1] : "1";
-    const url = `${this.base}/anime/${slug}/staffel-${season}`;
+    // (An old id without a movie index lists the whole "Filme" tab.)
+    const staffel = legacyMovie ? 0 : season;
+    const url = `${this.base}/anime/${slug}/staffel-${staffel}`;
     console.log("aniworld episodes: id=" + JSON.stringify(id) + " -> fetching " + url);
 
     const res = await fetch(url, { headers: { "Referer": `${this.base}/` } });
@@ -341,172 +405,158 @@ class Provider {
       return [];
     }
 
-    const escSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`/anime/${escSlug}/staffel-${season}/episode-(\\d+)`, "gi");
-
-    const seen: { [k: number]: boolean } = {};
-    const episodes: EpisodeDetails[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(html)) !== null) {
-      const num = parseInt(m[1], 10);
-      if (seen[num]) continue;
-      seen[num] = true;
-      episodes.push({
-        id: `${slug}/staffel-${season}/episode-${num}` + (isDub ? "|dub" : ""),
-        title: `Episode ${num}`,
-        number: num,
-        url: `${this.base}/anime/${slug}/staffel-${season}/episode-${num}`,
-      });
-    }
-
-    episodes.sort((a, b) => a.number - b.number);
-    if (episodes.length === 0) {
+    const numbers = this.episodeNumbers(slug, staffel, html);
+    if (numbers.length === 0) {
       console.log("aniworld episodes: no episode links found at " + url);
     }
-    return episodes;
+
+    return numbers.map((n: number) => ({
+      id: `${slug}/staffel-${staffel}/episode-${n}${dubSuffix}`,
+      title: `Episode ${n}`,
+      number: n,
+      url: this.episodeUrl(slug, staffel, n),
+    }));
   }
 
-  async findEpisodeServer(episode: EpisodeDetails, _server: string): Promise<EpisodeServer> {
-    const UA =
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
-    const wantDub = episode.id.indexOf("|dub") !== -1;
-    const pageUrl = episode.url;
+  /** Split an id made by makeResult() back into its parts. */
+  parseId(id: string): { slug: string; dub: boolean; season: number; movie: number; legacyMovie: boolean } {
+    const parts = id.split("|");
+    const seasonPart = parts.find((p: string) => p.startsWith("season:"));
+    const moviePart = parts.find((p: string) => p.startsWith("movie:"));
+    return {
+      slug: parts[0],
+      dub: parts.indexOf("dub") !== -1,
+      season: seasonPart ? parseInt(seasonPart.split(":")[1], 10) || 1 : 1,
+      movie: moviePart ? parseInt(moviePart.split(":")[1], 10) || 1 : 0,
+      legacyMovie: parts.indexOf("movie") !== -1,
+    };
+  }
 
-    const pageRes = await fetch(pageUrl, { headers: { "User-Agent": UA, "Referer": `${this.base}/` } });
+  // ================================================================= servers
+
+  async findEpisodeServer(episode: EpisodeDetails, server: string): Promise<EpisodeServer> {
+    const wanted = String(server || "VidMoly").toLowerCase();
+    if (wanted !== "voe" && wanted !== "vidmoly") {
+      throw new Error("Server " + server + " is not supported.");
+    }
+
+    const pageRes = await fetch(episode.url, {
+      headers: { "User-Agent": this.userAgent, "Referer": `${this.base}/` },
+    });
     const page = await pageRes.text();
     if (!pageRes.ok || !page) {
       throw new Error("AniWorld episode page failed, status " + pageRes.status);
     }
 
+    const buttons = this.parseHosterButtons(page);
+    console.log(
+      "aniworld: found " + buttons.length + " hoster button(s): " +
+        buttons.map((b) => b.host + "[" + b.label + "]").join(", ")
+    );
+
+    const candidates = buttons.filter((b) => b.host.toLowerCase() === wanted);
+    if (candidates.length === 0) {
+      throw new Error("No " + wanted + " link found for this episode.");
+    }
+
+    // Prefer the dub or sub button the user asked for, else take the first.
+    const wantDub = episode.id.indexOf("|dub") !== -1;
+    const isDubLabel = (label: string) => /synchron/i.test(label);
+    const pick =
+      candidates.find((b) => (wantDub ? isDubLabel(b.label) : !isDubLabel(b.label))) || candidates[0];
+    console.log("aniworld: using " + wanted + " [" + pick.label + "]");
+
+    const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
+    return wanted === "voe"
+      ? this.resolveVoe(target, episode.url)
+      : this.resolveVidmoly(target, episode.url);
+  }
+
+  /** The hoster buttons (VOE, VidMoly, ...) of an episode page. */
+  parseHosterButtons(page: string): { path: string; host: string; label: string }[] {
     const attr = (tag: string, name: string): string => {
       const m = tag.match(new RegExp(name + '="([^"]*)"'));
       return m ? m[1].replace(/&amp;/g, "&") : "";
     };
 
-    const buttons = (page.match(/<button[^>]*data-play-url="[^"]+"[^>]*>/g) || []).map((tag: string) => ({
+    return (page.match(/<button[^>]*data-play-url="[^"]+"[^>]*>/g) || []).map((tag: string) => ({
       path: attr(tag, "data-play-url"),
       host: attr(tag, "data-provider-name"),
       label: attr(tag, "data-language-label"),
-      langId: attr(tag, "data-language-id"),
     }));
-
-    const wanted = String(_server || "VidMoly").toLowerCase();
-    if (wanted !== "voe" && wanted !== "vidmoly") {
-      throw new Error("Server " + _server + " is not supported.");
-    }
-
-    const candidates = buttons.filter((b: any) => b.host.toLowerCase() === wanted);
-    if (candidates.length === 0) {
-      console.log("aniworld: no " + wanted + " buttons, hosters found: " + buttons.map((b: any) => b.host).join(","));
-      throw new Error("No " + wanted + " link found for this episode.");
-    }
-
-    const isDubLabel = (l: string) => /synchron/i.test(l);
-    const pick =
-      candidates.find((b: any) => (wantDub ? isDubLabel(b.label) : !isDubLabel(b.label))) || candidates[0];
-    console.log("aniworld: using " + wanted + " [" + pick.label + "]");
-
-    const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
-
-    if (wanted === "voe") {
-      return await this.resolveVoe(target, pageUrl, UA);
-    }
-    return await this.resolveVidmoly(target, pageUrl, UA);
   }
 
   // ---------------------------------------------------------------- VidMoly
 
-  async resolveVidmoly(target: string, pageUrl: string, UA: string): Promise<EpisodeServer> {
-    const embedRes = await fetch(target, { headers: { "User-Agent": UA, "Referer": pageUrl } });
-    const html = await embedRes.text();
-    if (!html) throw new Error("Empty Vidmoly response, status " + embedRes.status);
+  async resolveVidmoly(target: string, referer: string): Promise<EpisodeServer> {
+    const res = await fetch(target, { headers: { "User-Agent": this.userAgent, "Referer": referer } });
+    const html = await res.text();
+    if (!html) throw new Error("Empty Vidmoly response, status " + res.status);
 
     const m =
       html.match(/file\s*:\s*['"](https?:\/\/[^'"]+\.m3u8[^'"]*)['"]/i) ||
       html.match(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i);
     if (!m) {
-      console.log("aniworld: no m3u8 in hoster page, status " + embedRes.status + ": " + html.slice(0, 300));
+      console.log("aniworld: no m3u8 in hoster page, status " + res.status + ": " + html.slice(0, 300));
       throw new Error("Could not find a stream URL in the Vidmoly page.");
     }
 
     return {
       server: "VidMoly",
-      headers: { "Referer": "https://vidmoly.net/", "User-Agent": UA },
+      headers: { "Referer": "https://vidmoly.net/", "User-Agent": this.userAgent },
       videoSources: [{ url: (m[1] || m[0]).replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }],
     };
   }
 
   // -------------------------------------------------------------------- VOE
 
-  async resolveVoe(target: string, pageUrl: string, UA: string): Promise<EpisodeServer> {
-    const pageHeaders = {
+  async resolveVoe(target: string, referer: string): Promise<EpisodeServer> {
+    const headers = (ref: string) => ({
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "User-Agent": UA,
-    };
+      "User-Agent": this.userAgent,
+      "Referer": ref,
+    });
 
-    // 1) AniWorld's play-url redirects to a VOE domain (domains rotate).
-    const firstRes = await fetch(target, { headers: { ...pageHeaders, "Referer": pageUrl } });
-    if (!firstRes.ok) throw new Error("VOE request failed, status " + firstRes.status);
-    let html = await firstRes.text();
-    let finalUrl = (firstRes as any).url || target;
+    // AniWorld's play-url leads to a VOE domain (domains rotate).
+    const first = await fetch(target, { headers: headers(referer) });
+    console.log("aniworld: VOE step 1 status " + first.status + ", final url " + ((first as any).url || "(unknown)"));
+    if (!first.ok) throw new Error("VOE request failed, status " + first.status);
+    let html = await first.text();
+    let finalUrl: string = (first as any).url || target;
 
-    // 2) VOE sometimes answers with a tiny page that redirects via JS.
-    //    Follow it (at most twice) until the JSON payload shows up.
-    for (let hop = 0; hop < 2 && !this.hasVoePayload(html); hop++) {
-      const redirect =
-        html.match(/(?:window\.)?location(?:\.href)?\s*=\s*(["'])(https?:\/\/[^"']+)\1/i) ||
-        html.match(/location\.(?:replace|assign)\(\s*(["'])(https?:\/\/[^"']+)\1\s*\)/i);
-      if (!redirect) break;
-      console.log("aniworld: following VOE JS redirect to " + redirect[2].split("?")[0]);
-      const res = await fetch(redirect[2], { headers: { ...pageHeaders, "Referer": finalUrl } });
+    // VOE sometimes answers with a tiny page that redirects via JS. Follow it
+    // (at most twice) until the JSON payload shows up.
+    for (let hop = 0; hop < 2 && !this.voePayloadRe.test(html); hop++) {
+      const next = this.findJsRedirect(html);
+      if (!next) break;
+      console.log("aniworld: following VOE JS redirect to " + next.split("?")[0]);
+      const res = await fetch(next, { headers: headers(finalUrl) });
       if (!res.ok) throw new Error("VOE redirect request failed, status " + res.status);
       html = await res.text();
-      finalUrl = (res as any).url || redirect[2];
+      finalUrl = (res as any).url || next;
     }
 
     const sources = this.extractVoeSources(html);
-    if (sources.length === 0) {
-      throw new Error("VOE stream data could not be decoded.");
-    }
+    if (sources.length === 0) throw new Error("VOE stream data could not be decoded.");
+    console.log("aniworld: VOE decoded " + sources.length + " source(s), type " + sources[0].type);
 
     return {
       server: "VOE",
-      headers: { "Referer": finalUrl, "User-Agent": UA },
+      headers: { "Referer": finalUrl, "User-Agent": this.userAgent },
       videoSources: sources,
     };
   }
 
-  hasVoePayload(html: string): boolean {
-    return /<script\b[^>]*type=["']application\/json["']/i.test(html);
-  }
-
-  padBase64(value: string): string {
-    const standard = String(value).replace(/-/g, "+").replace(/_/g, "/");
-    return standard + "===".slice((standard.length + 3) % 4);
-  }
-
-  // Decoding chain used by VOE's current player page:
-  // ROT13 -> strip junk markers -> base64 -> reverse with -3 char shift -> base64 -> JSON
-  unpackVoe(packed: string): string {
-    let text = String(packed).replace(/[a-zA-Z]/g, (ch: string) => {
-      const base = ch <= "Z" ? 65 : 97;
-      return String.fromCharCode(((ch.charCodeAt(0) - base + 13) % 26) + base);
-    });
-
-    for (const marker of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
-      text = text.split(marker).join("");
-    }
-
-    const shifted = CryptoJS.enc.Latin1.stringify(CryptoJS.enc.Base64.parse(this.padBase64(text)));
-    let reversed = "";
-    for (let i = shifted.length - 1; i >= 0; i--) {
-      reversed += String.fromCharCode(shifted.charCodeAt(i) - 3);
-    }
-    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(this.padBase64(reversed)));
+  /** Destination of a `location = "..."`, `location.replace("...")` style redirect, or "". */
+  findJsRedirect(html: string): string {
+    const m =
+      html.match(/(?:window\.)?location(?:\.href)?\s*=\s*(["'])(https?:\/\/[^"']+)\1/i) ||
+      html.match(/location\.(?:replace|assign)\(\s*(["'])(https?:\/\/[^"']+)\1\s*\)/i);
+    return m ? m[2] : "";
   }
 
   extractVoeSources(html: string): VideoSource[] {
-    const blob = html.match(/<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i);
+    const blob = html.match(this.voePayloadRe);
     if (!blob) {
       console.log("aniworld: VOE payload not found (page length " + html.length + "): " + html.slice(0, 3000));
       throw new Error("VOE application/json payload not found.");
@@ -526,5 +576,34 @@ class Provider {
       return [{ url: info.direct_access_url, type: "mp4", quality: "auto", subtitles: [] }];
     }
     return [];
+  }
+
+  /**
+   * Decodes VOE's packed payload (the scheme changes every few months, so this
+   * is the first place to look if VOE stops working):
+   * ROT13 -> strip junk markers -> base64 -> reverse with -3 char shift -> base64 -> JSON
+   */
+  unpackVoe(packed: string): string {
+    let text = String(packed).replace(/[a-zA-Z]/g, (ch: string) => {
+      const base = ch <= "Z" ? 65 : 97;
+      return String.fromCharCode(((ch.charCodeAt(0) - base + 13) % 26) + base);
+    });
+
+    for (const marker of ["@$", "^^", "~@", "%?", "*~", "!!", "#&"]) {
+      text = text.split(marker).join("");
+    }
+
+    const shifted = CryptoJS.enc.Latin1.stringify(CryptoJS.enc.Base64.parse(this.padBase64(text)));
+    let reversed = "";
+    for (let i = shifted.length - 1; i >= 0; i--) {
+      reversed += String.fromCharCode(shifted.charCodeAt(i) - 3);
+    }
+    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Base64.parse(this.padBase64(reversed)));
+  }
+
+  /** URL-safe base64 -> standard base64 with padding. */
+  padBase64(value: string): string {
+    const standard = String(value).replace(/-/g, "+").replace(/_/g, "/");
+    return standard + "===".slice((standard.length + 3) % 4);
   }
 }
