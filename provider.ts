@@ -243,24 +243,63 @@ class Provider {
     const page = await this.fetchText(`${this.base}/anime/${slug}/staffel-0`);
     const numbers = this.episodeNumbers(slug, 0, page).slice(0, this.maxMovies);
 
-    // The tagged titles line up with the episode links one to one; if they
-    // don't, read each entry's own page instead.
-    const labels = this.taggedTitles(page);
-    const useLabels = labels.length === numbers.length;
+    // Read the table rows (number, German title, original title + tag). Some
+    // rows have no tag at all, so this goes by row, not by tag. If the rows
+    // can't be read, fall back to tagged titles, then to each entry's page.
+    const rows = this.tableRows(page, numbers);
+    const labels = rows ? [] : this.taggedTitles(page);
+    const useLabels = !rows && labels.length === numbers.length;
     const titles = await Promise.all(
-      numbers.map((n: number, i: number) => (useLabels ? Promise.resolve(labels[i].title) : this.movieTitle(slug, n)))
+      numbers.map((n: number, i: number) =>
+        rows ? Promise.resolve(rows[i].title) : useLabels ? Promise.resolve(labels[i].title) : this.movieTitle(slug, n)
+      )
     );
 
     const movies = numbers.map((n: number, i: number) => ({
       number: n,
       title: titles[i],
-      tag: useLabels ? labels[i].tag : "",
+      tag: rows ? rows[i].tag : useLabels ? labels[i].tag : "",
     }));
     console.log(
       "aniworld search: " + slug + " has " + movies.length + " movie/OVA entries: " +
         JSON.stringify(movies.map((m) => (m.tag ? "[" + m.tag + "] " : "") + m.title))
     );
     return movies;
+  }
+
+  /**
+   * One {title, tag} per entry number, read from the table rows: after each
+   * row's number come the (German) title and then the original title, e.g.
+   * "Veldora's diary [Episode 24.5] [OVA]". Returns null if any row is missing.
+   */
+  tableRows(html: string, numbers: number[]): { title: string; tag: string }[] | null {
+    const nodes = html
+      .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+      .split(/<[^>]+>/)
+      .map((text: string) => this.decodeEntities(text).replace(/\s+/g, " ").trim())
+      .filter((text: string) => text.length > 0);
+
+    let cursor = nodes.findIndex((t: string) => /^titel$/i.test(t));
+    if (cursor < 0) cursor = 0;
+    const rows: { title: string; tag: string }[] = [];
+    for (const n of numbers) {
+      let i = -1;
+      for (let j = cursor; j < nodes.length - 2; j++) {
+        if (nodes[j] === String(n)) { i = j; break; }
+      }
+      if (i < 0) return null;
+      const original = nodes[i + 2];
+      if (/^(hoster|dub|sub)$/i.test(original) || /^\d+$/.test(original)) return null;
+      const tagMatch = original.match(/\[(Movie|OVA|Special)\]\s*$/i);
+      const tag = tagMatch ? tagMatch[1].charAt(0).toUpperCase() + tagMatch[1].slice(1).toLowerCase() : "";
+      const title = original
+        .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
+        .replace(/\s*\[(?:Episode\s*[\d.]+|S\d+E[\d.]+)\]\s*$/i, "")
+        .trim();
+      rows.push({ title, tag: tag === "Ova" ? "OVA" : tag });
+      cursor = i + 3;
+    }
+    return rows;
   }
 
   /**
@@ -307,7 +346,7 @@ class Provider {
     const matches = movies.filter((m) => {
       const own = this.normalizeTitle(m.title);
       if (!own) return false;
-      return wanted.some((w: string) => w === own || (Math.min(w.length, own.length) >= 12 && (w.indexOf(own) !== -1 || own.indexOf(w) !== -1)));
+      return wanted.some((w: string) => w === own || (Math.min(w.length, own.length) >= 8 && (w.indexOf(own) !== -1 || own.indexOf(w) !== -1)));
     });
     if (matches.length > 0) return matches;
 
