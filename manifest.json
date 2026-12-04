@@ -3,7 +3,7 @@
   "name": "AniWorld",
   "description": "AniWorld is an online streaming provider for german sub/dubs.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/Aniworld/main/manifest.json",
-  "version": "1.4.0",
+  "version": "1.2.0",
   "author": "Meo",
   "type": "onlinestream-provider",
   "language": "typescript",
