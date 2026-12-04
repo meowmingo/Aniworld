@@ -5,33 +5,60 @@
  * AniWorld (aniworld.to) online streaming provider for Seanime.
  *
  * Site layout:
- *   /anime/<slug>                           show page (season tabs)
- *   /anime/<slug>/staffel-N                 season N, episodes restart at 1
- *   /anime/<slug>/staffel-0                 the "Filme" tab: movies and OVAs
- *   /anime/<slug>/staffel-N/episode-M       episode page with the hoster buttons
+ *   /anime/<slug>                       show page with the season tabs
+ *   /anime/<slug>/staffel-N             season N (episodes restart at 1)
+ *   /anime/<slug>/staffel-0             the "Filme" tab: movies, OVAs, specials
+ *   /anime/<slug>/staffel-N/episode-M   episode page with the hoster buttons
  *
- * Search result ids carry what findEpisodes needs, separated by "|":
- *   <slug>                    season 1
- *   <slug>|season:N           season N
- *   <slug>|movie:K            movie/OVA number K from the "Filme" tab
- *   <slug>|movie:K-L          entries K..L played as episodes 1..N (Seanime bundles)
- *   ... plus "|dub" for the German dub
+ * A search result id carries what findEpisodes needs, separated by "|":
+ *   <slug>               season 1
+ *   <slug>|season:N      season N
+ *   <slug>|movie:K       Filme entry K
+ *   <slug>|movie:K-L     Filme entries K..L, played as episodes 1..N
+ *   <slug>|movie         (old ids) the whole Filme tab
+ *   ... plus "|dub" for the German dub.
+ *
+ * How matching works:
+ *   Series   the season marker in any title ("II", "2nd Season", ...), else the
+ *            season whose episode count equals the media's, else season 1.
+ *   Films    every Filme entry and run of consecutive entries is scored against
+ *            the media (titles, ani.zip episode titles, season tag, kind tag,
+ *            episode count) and the best one is returned first, carrying the
+ *            exact title Seanime searched with so Seanime picks it.
  */
-/** One entry of a show's "Filme" tab. */
-type Film = { number: number; title: string; alt: string; tag: string; season: number };
+
+/** One row of a show's Filme tab: original title, German title, kind tag, season tag. */
+type FilmRow = { title: string; alt: string; tag: string; season: number };
+
+/** A Filme entry: its number on the tab plus its row. */
+type Film = FilmRow & { number: number };
+
+/** A run of consecutive Filme entries and how well it fits the media. */
+type FilmUnit = { films: Film[]; score: number; evidence: boolean; why: string };
+
+/** One possible answer for a film-like media, before ranking. */
+type FilmCandidate = {
+  score: number;
+  evidence: boolean; // backed by a title, episode title or season match (not a guess)
+  film: boolean; // a Filme entry (true) or a show page of its own (false)
+  slug: string;
+  why: string;
+  build: (title: string) => SearchResult;
+};
 
 class Provider {
   base: string = "https://aniworld.to";
   userAgent: string =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-  // Expanding a show into seasons/movies costs extra requests, so only the
-  // first few search results get that treatment.
-  manualLookupLimit: number = 5;
-  autoLookupLimit: number = 3;
-  maxMovies: number = 40;
+  // Looking inside a show (seasons, Filme tab) costs extra requests, so only
+  // the first few shows of a search get that.
+  manualLookupLimit: number = 5; // manual search: list seasons and films
+  autoLookupLimit: number = 3; // series: check episode counts
+  filmLookupLimit: number = 4; // movies/OVAs: score the Filme entries
+  maxFilms: number = 40; // Filme entries read per show
 
-  // Per-episode titles from ani.zip, per AniList id (Seanime searches twice per match).
+  // ani.zip episode titles per AniList id.
   episodeTitleCache: { [id: string]: string[][] } = {};
 
   // The <script type="application/json"> block holding VOE's packed stream data.
@@ -47,19 +74,17 @@ class Provider {
   // ================================================================== search
 
   async search(query: SearchOptions): Promise<SearchResult[]> {
-    // Manual search sends an empty media object (id 0): treat that as no media.
+    // A manual search sends an empty media object (id 0): treat it as none.
     const given: any = (query as any).media;
     const media: any = given && given.id ? given : null;
     const dub = !!query.dub;
 
-    // Every title Seanime knows for this media: the season marker ("II",
-    // "2nd Season", ...) is often only in one of them. A manual search has no
-    // media, so then only the typed text is available.
+    // Every title of the media: a season marker is often in only one of them.
     const titles = this.collectTitles(query.query, media);
     const season = this.firstSeason(titles);
 
-    // Movies, OVAs and specials live under "staffel-0" (the "Filme" tab) on
-    // AniWorld. An ONA can be a film entry or a normal series.
+    // Movies, OVAs and specials live on the Filme tab. An ONA can be a Filme
+    // entry or a normal series.
     const format = media && media.format ? String(media.format).toUpperCase() : "";
     const filmFormat =
       format === "MOVIE" || format === "OVA" || format === "SPECIAL" || (!format && /\bmovie\b/i.test(query.query));
@@ -75,28 +100,25 @@ class Provider {
     );
 
     // Seanime searches once with the romaji and once with the English title,
-    // merges both result lists and keeps the closest title (the first one on a
-    // tie). AniWorld's search can find different shows for each, so for a
-    // film-like media search with every title and rank the same shows both times.
-    const shows = media && maybeFilm ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term, maybeFilm);
+    // merges the results and keeps the closest title (the romaji one on a tie).
+    // AniWorld may find different shows for each, so for a film-like media
+    // search with every title, so both searches rank the same shows.
+    const shows =
+      media && maybeFilm ? await this.findShowsForTitles(titles, maybeFilm) : await this.findShows(term, maybeFilm);
     const single = (item: any) => this.makeResult(item, dub, season ? { season } : {});
 
-    // Manual search: Seanime sends no media info and the text has no season
-    // marker, so every result would map to season 1. Offer one entry per
-    // season plus one per movie/OVA instead.
+    // Manual search: no media and no season marker, so list every season and
+    // every Filme entry of the first few shows to pick from.
     if (!season && !media) {
       return this.expandShows(shows, this.manualLookupLimit, single, (item, slug) =>
         this.manualEntries(item, slug, dub, single)
       );
     }
 
-    // Automatic match for a movie/OVA/special: score every film entry (and
-    // every bundle of consecutive entries) against the media and return the
-    // best one first.
     if (media && maybeFilm) {
       const ranked = await this.matchFilms(shows, media, titles, season, format, filmFormat, dub, query.query);
       if (ranked.length > 0) return ranked;
-      // An ONA that fits no film entry is a normal series: fall through.
+      // An ONA that fits no Filme entry is a normal series: fall through.
     }
 
     return this.seasonResults(shows, media, season, dub, single);
@@ -120,22 +142,7 @@ class Provider {
     return shows.map(single);
   }
 
-  /** What to type into AniWorld's search: the title without season/format words. */
-  searchTerm(text: string, maybeFilm: boolean): string {
-    let term = this.stripSeasonMarkers(text).replace(/\b(?:the\s+)?movie\b/gi, "");
-    if (maybeFilm) {
-      // Only "(ONA)" or a trailing "OVA": a show can have such a word in its name.
-      term = term
-        .replace(/\(\s*(?:ova|oad|ona|tv|specials?)\s*\)/gi, "")
-        .replace(/\s+(?:ova|oad|ona|specials?)\s*$/i, "");
-    }
-    term = term
-      .replace(/\s+([:!?,])/g, "$1")
-      .replace(/\s{2,}/g, " ")
-      .replace(/[\s:\-–]+$/, "")
-      .trim();
-    return term || text;
-  }
+  // ======================================================== titles and terms
 
   /**
    * Every title of the media, then the typed query if it is not one of them.
@@ -166,14 +173,32 @@ class Provider {
     return 0;
   }
 
-  /** Search AniWorld; movie titles rarely match the show name, so retry shorter. */
+  /** What to type into AniWorld's search: the title without season/format words. */
+  searchTerm(text: string, maybeFilm: boolean): string {
+    let term = this.stripSeasonMarkers(text).replace(/\b(?:the\s+)?movie\b/gi, "");
+    if (maybeFilm) {
+      // Only "(ONA)" or a trailing "OVA": a show can have such a word in its name.
+      term = term
+        .replace(/\(\s*(?:ova|oad|ona|tv|specials?)\s*\)/gi, "")
+        .replace(/\s+(?:ova|oad|ona|specials?)\s*$/i, "");
+    }
+    term = term
+      .replace(/\s+([:!?,])/g, "$1")
+      .replace(/\s{2,}/g, " ")
+      .replace(/[\s:\-–]+$/, "")
+      .trim();
+    return term || text;
+  }
+
+  // ============================================================ finding shows
+
+  /** Search AniWorld; film titles rarely match the show name, so retry shorter. */
   async findShows(term: string, maybeFilm: boolean): Promise<any[]> {
     const shows = await this.suggestShows(term);
     if (shows.length > 0 || !maybeFilm) return shows;
 
-    // Shorter forms of the title, most specific first: without a trailing
-    // number, up to the first ":" or "-", up to the first ":", then the first
-    // three words, then the first two.
+    // Shorter forms, most specific first: without a trailing number, up to the
+    // first ":" or "-", up to the first ":", the first three words, the first two.
     const candidates = [
       term.replace(/\s+\d+$/, ""),
       term.split(/\s*[:\-–]\s*/)[0],
@@ -255,6 +280,8 @@ class Provider {
     return data.shows.filter((item: any) => item.url && item.url.indexOf("/anime/") === 0);
   }
 
+  // ============================================================ manual search
+
   /** Turn each show into results; only the first `limit` shows are expanded. */
   async expandShows(
     shows: any[],
@@ -274,7 +301,7 @@ class Provider {
     return results;
   }
 
-  /** Manual search entries for one show: its seasons, then its movies/OVAs. */
+  /** Manual search entries for one show: its seasons, then its Filme entries. */
   async manualEntries(
     item: any,
     slug: string,
@@ -283,36 +310,44 @@ class Provider {
   ): Promise<SearchResult[]> {
     const nums = await this.seasonNumbers(slug);
     const seasons = nums.filter((n: number) => n > 0);
-    const hasMovies = nums.indexOf(0) !== -1;
+    const hasFilms = nums.indexOf(0) !== -1;
 
     const results: SearchResult[] = [];
     if (seasons.length > 1) {
       for (const n of seasons) {
         results.push(this.makeResult(item, dub, { season: n, title: `${item.name} (Staffel ${n})` }));
       }
-    } else if (seasons.length === 1 || !hasMovies) {
+    } else if (seasons.length === 1 || !hasFilms) {
       results.push(single(item));
     }
 
-    if (hasMovies) {
-      for (const film of await this.movieList(slug)) results.push(this.movieResult(item, film, dub));
+    if (hasFilms) {
+      for (const film of await this.filmList(slug)) results.push(this.manualFilmResult(item, film, dub));
     }
     return results;
   }
 
-  // =============================================================== film tab
+  /** A Filme entry as a manual search entry: "Show - Title (OVA 4)". */
+  manualFilmResult(item: any, film: Film, dub: boolean): SearchResult {
+    const label = `${film.tag || "Film"} ${film.number}`;
+    const name = film.title || film.alt;
+    const title = name ? `${item.name} - ${name} (${label})` : `${item.name} (${label})`;
+    return this.makeResult(item, dub, { movie: film.number, title });
+  }
+
+  // ================================================================ Filme tab
 
   /**
-   * Entries of a show's "Filme" tab (staffel-0), in page order. Each table row
+   * Entries of a show's Filme tab (staffel-0), in page order. Each table row
    * has a number, a German title and the original (usually English) title
    * with markers such as "[Movie]", "[OVA2 S5 E27]" or "[Episode S02E12.5]".
    */
-  async movieList(slug: string): Promise<Film[]> {
+  async filmList(slug: string): Promise<Film[]> {
     const page = await this.fetchText(`${this.base}/anime/${slug}/staffel-0`);
-    const numbers = this.episodeNumbers(slug, 0, page).slice(0, this.maxMovies);
+    const numbers = this.episodeNumbers(slug, 0, page).slice(0, this.maxFilms);
 
     // Read the table by row. If that fails, fall back to the tagged titles,
-    // then to each entry's own page.
+    // then to each entry's own page (only the first 20: one request each).
     let films: Film[];
     const rows = this.tableRows(page, numbers);
     const labels = rows ? [] : this.taggedTitles(page);
@@ -321,8 +356,9 @@ class Provider {
     } else if (labels.length === numbers.length) {
       films = numbers.map((n: number, i: number) => ({ number: n, title: labels[i].title, alt: "", tag: labels[i].tag, season: 0 }));
     } else {
-      // Each entry's page is one request, so only the first 20 are read.
-      const titles = await Promise.all(numbers.map((n: number, i: number) => (i < 20 ? this.movieTitle(slug, n) : Promise.resolve(""))));
+      const titles = await Promise.all(
+        numbers.map((n: number, i: number) => (i < 20 ? this.filmPageTitle(slug, n) : Promise.resolve("")))
+      );
       films = numbers.map((n: number, i: number) => ({ number: n, title: titles[i], alt: "", tag: "", season: 0 }));
     }
 
@@ -334,17 +370,20 @@ class Provider {
   }
 
   /** One parsed row per entry number, or null if any row can't be found. */
-  tableRows(html: string, numbers: number[]): { title: string; alt: string; tag: string; season: number }[] | null {
+  tableRows(html: string, numbers: number[]): FilmRow[] | null {
     const nodes = this.textNodes(html);
     let cursor = nodes.findIndex((t: string) => /^titel$/i.test(t));
     if (cursor < 0) cursor = 0;
 
     const junk = /^(hoster|dub|sub|titel|sprache|wo anschauen|#)$/i;
-    const rows: { title: string; alt: string; tag: string; season: number }[] = [];
+    const rows: FilmRow[] = [];
     for (const n of numbers) {
       let i = -1;
       for (let j = cursor; j < nodes.length - 1; j++) {
-        if (nodes[j] === String(n)) { i = j; break; }
+        if (nodes[j] === String(n)) {
+          i = j;
+          break;
+        }
       }
       if (i < 0) return null;
 
@@ -363,8 +402,8 @@ class Provider {
   }
 
   /** Title, German title, kind tag and season marker of one table row. */
-  parseFilmRow(original: string, german: string): { title: string; alt: string; tag: string; season: number } {
-    // The kind is in a bracket or parenthesis: [Movie], [OVA2 S4 E26], (OVA2 S5 E27), [Special 170+1] ...
+  parseFilmRow(original: string, german: string): FilmRow {
+    // The kind is in a bracket or parenthesis: [Movie], [OVA2 S4 E26], (OVA2 S5 E27], [Special 170+1] ...
     let tag = "";
     for (const group of original.match(/[\[(][^\])]*[\])]/g) || []) {
       if (/\b(?:movie|film)\b/i.test(group)) tag = "Movie";
@@ -383,15 +422,6 @@ class Provider {
         .trim();
 
     return { title: clean(original), alt: clean(german), tag, season: seasonMatch ? parseInt(seasonMatch[1], 10) : 0 };
-  }
-
-  /** Visible text pieces of a page, in order. */
-  textNodes(html: string): string[] {
-    return html
-      .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
-      .split(/<[^>]+>/)
-      .map((text: string) => this.decodeEntities(text).replace(/\s+/g, " ").trim())
-      .filter((text: string) => text.length > 0);
   }
 
   /** Fallback reader: titles that end in a "[Movie]", "[OVA]" or "[Special]" tag. */
@@ -416,13 +446,39 @@ class Provider {
     return found;
   }
 
-  // ========================================================== film matching
+  /** Last-resort reader: the title on a Filme entry's own page ("" if unreadable). */
+  async filmPageTitle(slug: string, k: number): Promise<string> {
+    const page = await this.fetchText(this.episodeUrl(slug, 0, k));
+    const h1 = page.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    if (!h1) return "";
+
+    // Some pages put the title inside the heading ("... · Episode 2 Choker Game"),
+    // others in the first text after it.
+    const headingText = h1[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const inHeading = headingText.match(/Episode\s+\d+\s+(.+)$/i);
+    const afterHeading = page
+      .slice((h1.index || 0) + h1[0].length)
+      .match(/^\s*(?:<[^>]+>\s*)*([^<\s][^<]*)/);
+    const raw = inHeading ? inHeading[1] : afterHeading ? afterHeading[1] : "";
+    if (!raw) return "";
+
+    const title = this.decodeEntities(raw)
+      .replace(/\s+/g, " ")
+      .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
+      .trim();
+    if (title.length < 2 || title.length > 200 || /staffel|episode/i.test(title)) return "";
+    // Page furniture that can follow the heading is not a title.
+    if (/^(hoster|audio|deutsch|englisch|japanisch|untertitel|synchron|sprache)\b/i.test(title)) return "";
+    return title;
+  }
+
+  // ============================================================ film matching
 
   /**
-   * Rank what each show offers for a movie/OVA/special/ONA media and return
-   * the results best first. The best one carries the exact title Seanime
-   * searched with, so Seanime's own title comparison settles on it.
-   * Returns [] when the media is an ONA that fits no film entry.
+   * Rank what each show offers for a movie/OVA/special/ONA media, best first.
+   * The best one carries the exact title Seanime searched with, so Seanime's
+   * own title comparison settles on it. Returns [] when the media is an ONA
+   * that fits no Filme entry (it is then treated as a series).
    */
   async matchFilms(
     shows: any[],
@@ -436,24 +492,16 @@ class Provider {
   ): Promise<SearchResult[]> {
     const total = Math.max(0, Number(media.episodeCount) || 0);
     const episodeTitles = await this.episodeTitles(media, total);
-    const candidates: {
-      score: number;
-      evidence: boolean;
-      film: boolean;
-      slug: string;
-      why: string;
-      build: (title: string) => SearchResult;
-    }[] = [];
+    const candidates: FilmCandidate[] = [];
 
-    for (let i = 0; i < shows.length && i < this.autoLookupLimit + 1; i++) {
+    for (let i = 0; i < shows.length && i < this.filmLookupLimit; i++) {
       const item = shows[i];
       const slug = this.slugOf(item);
-      const nums = await this.seasonNumbers(slug);
-      const hasFilms = nums.indexOf(0) !== -1;
+      const hasFilms = (await this.seasonNumbers(slug)).indexOf(0) !== -1;
       const showFit = this.nameFit(item.name, titles);
 
-      // The media may be a show of its own (a movie or OVA series with its
-      // own page). With a Filme tab next to it, the episode count must agree.
+      // The media may have a show page of its own (a movie or OVA series).
+      // Next to a Filme tab, that needs the episode count to agree.
       if (filmFormat) {
         let isShow = this.sameName(item.name, titles);
         if (isShow && hasFilms) isShow = total > 1 && (await this.episodeCount(slug, season || 1)) === total;
@@ -464,13 +512,14 @@ class Provider {
             film: false,
             slug,
             why: `${slug} as a show (name fit ${showFit.toFixed(2)})`,
-            build: (title: string) => this.makeResult(item, dub, season ? { season, title: title || item.name } : { title: title || item.name }),
+            build: (title: string) =>
+              this.makeResult(item, dub, season ? { season, title: title || item.name } : { title: title || item.name }),
           });
         }
       }
       if (!hasFilms) continue;
 
-      const unit = this.bestFilmUnit(await this.movieList(slug), titles, item.name, season, format, total, episodeTitles);
+      const unit = this.bestFilmUnit(await this.filmList(slug), titles, item.name, season, format, total, episodeTitles);
       if (!unit) continue;
       const numbers = unit.films.map((f) => f.number);
       candidates.push({
@@ -488,11 +537,11 @@ class Provider {
       console.log("aniworld match: " + c.score.toFixed(2) + (c.evidence ? " " : " (guess) ") + c.why);
     }
     if (candidates.length === 0) return [];
+
     if (!filmFormat && !candidates[0].evidence) {
-      // An ONA that fits no film entry is usually a normal series. But if the
+      // An ONA that fits no Filme entry is usually a normal series. But if the
       // title names a season ("Season 5 OVA") and that season's episode count
-      // is far off the media's (25 vs 2), the season is wrong; keep the best
-      // film guess instead.
+      // is far off the media's (25 vs 2), the season is wrong: keep the guess.
       const top = candidates[0];
       if (!top.film || !season || !total || (await this.seasonFits(top.slug, season, total))) {
         console.log("aniworld match: no film entry fits, treating it as a series");
@@ -505,18 +554,15 @@ class Provider {
 
   /**
    * The entry, or run of consecutive entries, that best fits the media.
-   *
-   * Every entry alone, every run of `total` consecutive entries (Seanime
-   * sometimes bundles AniWorld entries into one media), and every run of
-   * entries that fit by title or season is scored on:
-   *   episodes (x3) entry k's title vs the title of the media's episode k
-   *                (from ani.zip, the same titles Seanime shows), 0..1 each
-   *   title  (x2)  how well the entry titles fit the media titles (0..1 each)
-   *   season       +1 per entry tagged with the media's season, -1 if another
-   *   kind         +0.3 per entry whose tag fits the format, -0.3 if it doesn't
-   *   size         +0.5 if the run has as many entries as the media has episodes,
- *                -0.4 per entry too many or too few
-   *   recency      a hair for newer entries, to break ties
+   * Seanime sometimes bundles several Filme entries into one media, so runs
+   * are scored as well as single entries:
+   *   episodes (x3)  entry k's title vs the media's episode k title (ani.zip), 0..1
+   *   title    (x2)  entry titles vs the media's titles, 0..1
+   *   season         +1 per entry tagged with the media's season, -1 per other season
+   *   kind           +0.3 per entry whose tag fits the format, -0.3 if it doesn't
+   *   size           +0.5 if the run has as many entries as the media has
+   *                  episodes, else -0.4 per entry too many or too few
+   *   recency        a hair for newer entries, to break ties
    */
   bestFilmUnit(
     films: Film[],
@@ -526,31 +572,64 @@ class Provider {
     format: string,
     total: number,
     episodeTitles: string[][] = []
-  ): { films: Film[]; score: number; evidence: boolean; why: string } | null {
+  ): FilmUnit | null {
     if (films.length === 0) return null;
-    const fits = films.map((f) => Math.max(this.titleFit(f.title, titles, showName), this.titleFit(f.alt, titles, showName)));
-    // Fit of entry i as the media's episode k (0-based), against that episode's titles.
-    const episodeFit = (i: number, k: number): number => {
-      const names = episodeTitles[k];
-      if (!names || names.length === 0) return 0;
-      return Math.max(this.titleFit(films[i].title, names, showName), this.titleFit(films[i].alt, names, showName));
-    };
-    const episodeFits = films.map((_f, i) => episodeTitles.map((_t, k) => episodeFit(i, k)));
+
+    // fits[i]: entry i vs the media's titles; episodeFits[i][k]: entry i as episode k+1.
+    const fitOf = (film: Film, names: string[]) =>
+      Math.max(this.titleFit(film.title, names, showName), this.titleFit(film.alt, names, showName));
+    const fits = films.map((f) => fitOf(f, titles));
+    const episodeFits = films.map((f) => episodeTitles.map((names) => (names && names.length > 0 ? fitOf(f, names) : 0)));
+
     const kind = this.kindTags(format);
     const newest = films[films.length - 1].number || 1;
 
-    const units: number[][] = [];
+    let best: FilmUnit | null = null;
+    for (const unit of this.filmRuns(films, fits, episodeFits, season, total)) {
+      const n = unit.length;
+      const mean = (f: (i: number) => number) => unit.reduce((sum, i) => sum + f(i), 0) / n;
+      const title = mean((i) => fits[i]);
+      const episodes = episodeTitles.length > 0 ? unit.reduce((sum, i, k) => sum + (episodeFits[i][k] || 0), 0) / n : 0;
+      const seasonScore = season ? mean((i) => (films[i].season === season ? 1 : films[i].season > 0 ? -1 : 0)) : 0;
+      const kindScore = kind.length
+        ? mean((i) => (!films[i].tag ? 0 : kind.indexOf(films[i].tag.toLowerCase()) !== -1 ? 0.3 : -0.3))
+        : 0;
+      const size = total > 0 ? (n === total ? 0.5 : -0.4 * Math.min(Math.abs(n - total), 3)) : n === 1 ? 0.2 : -0.2;
+      const recency = (0.05 * films[unit[n - 1]].number) / newest;
+      const score = 3 * episodes + 2 * title + seasonScore + kindScore + size + recency;
+
+      if (!best || score > best.score) {
+        best = {
+          films: unit.map((i) => films[i]),
+          score,
+          evidence: episodes > 0 || title > 0 || seasonScore > 0,
+          why: `episodes ${episodes.toFixed(2)}, title ${title.toFixed(2)}, season ${seasonScore.toFixed(1)}, kind ${kindScore.toFixed(1)}, size ${n}/${total || "?"}`,
+        };
+      }
+    }
+    return best;
+  }
+
+  /**
+   * The runs of consecutive entries worth scoring (as index lists): every
+   * single entry, every run of `total` entries, every run of entries that fit
+   * by title or by season, and every run of `total` starting at the entry
+   * that fits episode 1. Order matters: on a tie the earlier run wins.
+   */
+  filmRuns(films: Film[], fits: number[], episodeFits: number[][], season: number, total: number): number[][] {
+    const runs: number[][] = [];
     const seen: { [key: string]: boolean } = {};
     const add = (from: number, to: number) => {
       const key = from + "-" + to;
       if (to < from || seen[key]) return;
       for (let i = from + 1; i <= to; i++) if (films[i].number !== films[i - 1].number + 1) return;
       seen[key] = true;
-      const unit: number[] = [];
-      for (let i = from; i <= to; i++) unit.push(i);
-      units.push(unit);
+      const run: number[] = [];
+      for (let i = from; i <= to; i++) run.push(i);
+      runs.push(run);
     };
-    const runsWhere = (ok: (i: number) => boolean) => {
+    // Every maximal stretch (of 2+ entries) where `ok` holds.
+    const stretchesWhere = (ok: (i: number) => boolean) => {
       let start = -1;
       for (let i = 0; i <= films.length; i++) {
         if (i < films.length && ok(i)) {
@@ -564,36 +643,12 @@ class Provider {
 
     for (let i = 0; i < films.length; i++) add(i, i);
     if (total > 1) for (let i = 0; i + total <= films.length; i++) add(i, i + total - 1);
-    runsWhere((i) => fits[i] > 0);
-    if (season) runsWhere((i) => films[i].season === season);
-    // Runs that start at the entry fitting episode 1.
-    if (total > 1 && episodeTitles.length > 0) {
+    stretchesWhere((i) => fits[i] > 0);
+    if (season) stretchesWhere((i) => films[i].season === season);
+    if (total > 1 && episodeFits.length > 0 && episodeFits[0].length > 0) {
       for (let i = 0; i + total <= films.length; i++) if (episodeFits[i][0] > 0) add(i, i + total - 1);
     }
-
-    let best: { films: Film[]; score: number; evidence: boolean; why: string } | null = null;
-    for (const unit of units) {
-      const n = unit.length;
-      const mean = (f: (i: number) => number) => unit.reduce((sum, i) => sum + f(i), 0) / n;
-      const title = mean((i) => fits[i]);
-      const episodes = episodeTitles.length > 0 ? unit.reduce((sum, i, k) => sum + (episodeFits[i][k] || 0), 0) / n : 0;
-      const seasonScore = season ? mean((i) => (films[i].season === season ? 1 : films[i].season > 0 ? -1 : 0)) : 0;
-      const kindScore = kind.length
-        ? mean((i) => (!films[i].tag ? 0 : kind.indexOf(films[i].tag.toLowerCase()) !== -1 ? 0.3 : -0.3))
-        : 0;
-      const size = total > 0 ? (n === total ? 0.5 : -0.4 * Math.min(Math.abs(n - total), 3)) : n === 1 ? 0.2 : -0.2;
-      const recency = (0.05 * films[unit[n - 1]].number) / newest;
-      const score = 3 * episodes + 2 * title + seasonScore + kindScore + size + recency;
-      if (!best || score > best.score) {
-        best = {
-          films: unit.map((i) => films[i]),
-          score,
-          evidence: episodes > 0 || title > 0 || seasonScore > 0,
-          why: `episodes ${episodes.toFixed(2)}, title ${title.toFixed(2)}, season ${seasonScore.toFixed(1)}, kind ${kindScore.toFixed(1)}, size ${n}/${total || "?"}`,
-        };
-      }
-    }
-    return best;
+    return runs;
   }
 
   /**
@@ -628,13 +683,14 @@ class Provider {
             .replace(/^(?:extra|bonus|special|ova|oad)\s*\d*\s*[:\-–]\s*/i, "")
             .replace(/`/g, "'")
             .trim();
-          if (name && !/^(?:episode|ep\.?|ova|oad|special|movie|film)\s*\d*$/i.test(name) && names.indexOf(name) === -1) names.push(name);
+          const generic = /^(?:episode|ep\.?|ova|oad|special|movie|film)\s*\d*$/i.test(name);
+          if (name && !generic && names.indexOf(name) === -1) names.push(name);
         }
       }
       list.push(names);
     }
 
-    // Keep it only if at least one episode has a usable title.
+    // Keep the list only if at least one episode has a usable title.
     const useful = list.some((names) => names.length > 0) ? list : [];
     console.log("aniworld match: episode titles for AniList " + id + ": " + (useful.length ? JSON.stringify(useful.map((n) => n[0] || "")) : "none"));
     this.episodeTitleCache[id] = useful;
@@ -658,7 +714,7 @@ class Provider {
     return kinds[format] || [];
   }
 
-  // ============================================================ title words
+  // ========================================================= comparing titles
 
   /**
    * Meaningful words of a title: lower case, accents folded, filler and
@@ -673,7 +729,7 @@ class Provider {
     ];
     let text = String(title || "").toLowerCase();
     try {
-      text = text.normalize("NFD").replace(/[̀-ͯ]/g, "");
+      text = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     } catch (e) {
       // no String.normalize: compare without folding
     }
@@ -685,10 +741,10 @@ class Provider {
   }
 
   /**
-   * How well an entry title fits the media (0, or 0.6..1), ignoring the show's
-   * own name: mostly the share of the shorter title's words found in the
-   * other, a little the overall overlap. "Make It! Do-or-Die Survival Training (1)"
-   * fits "My Hero Academia: Make It! Do-or-Die Survival Training" almost fully.
+   * How well an entry title fits any of `titles` (0, or 0.6..1), ignoring the
+   * show's own name: mostly the share of the shorter title's words found in
+   * the other, a little the overall overlap. "Make It! Do-or-Die Survival
+   * Training (1)" fits "My Hero Academia: Make It! Do-or-Die Survival Training".
    */
   titleFit(entry: string, titles: string[], showName: string): number {
     const drop = this.titleWords(showName);
@@ -710,7 +766,7 @@ class Provider {
     return best >= 0.6 ? best : 0;
   }
 
-  /** Word overlap (Dice) between a show name and the media's best title. */
+  /** Word overlap (Dice) between a show name and the media's best-fitting title. */
   nameFit(name: string, titles: string[]): number {
     const own = this.titleWords(name);
     let best = 0;
@@ -733,89 +789,7 @@ class Provider {
     });
   }
 
-  // ========================================================== film results
-
-  /** "Show: Title A + Title B" for a film result that is not the pick. */
-  filmName(item: any, films: Film[]): string {
-    return item.name + ": " + films.map((f) => f.title || f.alt || "Film " + f.number).join(" + ");
-  }
-
-  /** A movie/OVA as a manual search entry: "Show - Title (OVA 4)". */
-  movieResult(item: any, film: Film, dub: boolean): SearchResult {
-    const label = `${film.tag || "Film"} ${film.number}`;
-    const name = film.title || film.alt;
-    const title = name ? `${item.name} - ${name} (${label})` : `${item.name} (${label})`;
-    return this.makeResult(item, dub, { movie: film.number, title });
-  }
-
-  decodeEntities(text: string): string {
-    return text
-      .replace(/&amp;/g, "&")
-      .replace(/&#0?39;|&apos;|&rsquo;/g, "'")
-      .replace(/&quot;/g, '"');
-  }
-
-  /** Best-effort title of one movie/OVA ("" when it can't be read). */
-  async movieTitle(slug: string, k: number): Promise<string> {
-    const page = await this.fetchText(this.episodeUrl(slug, 0, k));
-    const h1 = page.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-    if (!h1) return "";
-
-    // Some pages put the title inside the heading ("... · Episode 2 Choker Game"),
-    // others in the first text after it.
-    const headingText = h1[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-    const inHeading = headingText.match(/Episode\s+\d+\s+(.+)$/i);
-    const afterHeading = page
-      .slice((h1.index || 0) + h1[0].length)
-      .match(/^\s*(?:<[^>]+>\s*)*([^<\s][^<]*)/);
-    const raw = inHeading ? inHeading[1] : afterHeading ? afterHeading[1] : "";
-    if (!raw) return "";
-
-    const title = this.decodeEntities(raw)
-      .replace(/\s+/g, " ")
-      .replace(/\s*\[(?:Movie|OVA|Special)\]\s*$/i, "")
-      .trim();
-    if (title.length < 2 || title.length > 200 || /staffel|episode/i.test(title)) return "";
-    // Page furniture that can follow the heading is not a title.
-    if (/^(hoster|audio|deutsch|englisch|japanisch|untertitel|synchron|sprache)\b/i.test(title)) return "";
-    return title;
-  }
-
-  /** The AniWorld season whose episode count equals `total` (0 if none). */
-  async seasonByEpisodeCount(slug: string, total: number): Promise<number> {
-    const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
-    if (seasons.length < 2) return 0;
-
-    for (const n of seasons) {
-      const count = await this.episodeCount(slug, n);
-      console.log("aniworld search: " + slug + " staffel-" + n + " has " + count + " episodes (media has " + total + ")");
-      if (count === total) return n;
-    }
-    return 0;
-  }
-
-  /** Build one search result; the id encodes season/movie/dub for findEpisodes. */
-  makeResult(item: any, dub: boolean, opts: { season?: number; movie?: number | number[]; title?: string }): SearchResult {
-    let id = this.slugOf(item);
-    let url = `${this.base}${item.url}`;
-    const movies = Array.isArray(opts.movie) ? opts.movie : opts.movie ? [opts.movie] : [];
-    if (movies.length > 0) {
-      // "movie:4" for one entry, "movie:4-5" for a run of consecutive entries
-      id += `|movie:${movies.length > 1 ? `${movies[0]}-${movies[movies.length - 1]}` : movies[0]}`;
-      url += `/staffel-0/episode-${movies[0]}`;
-    } else if (opts.season) {
-      id += `|season:${opts.season}`;
-      url += `/staffel-${opts.season}`;
-    }
-    if (dub) id += "|dub";
-    return { id, title: opts.title || item.name, url, subOrDub: dub ? "dub" : "sub" };
-  }
-
-  slugOf(item: any): string {
-    return String(item.url).replace("/anime/", "");
-  }
-
-  // ========================================================= season detection
+  // ================================================================== seasons
 
   /**
    * Season number found in a title, or 0 if there is no marker.
@@ -851,20 +825,77 @@ class Provider {
       .trim();
   }
 
-  // ============================================================== site lookups
+  /** The AniWorld season whose episode count equals `total` (0 if none). */
+  async seasonByEpisodeCount(slug: string, total: number): Promise<number> {
+    const seasons = (await this.seasonNumbers(slug)).filter((n: number) => n > 0);
+    if (seasons.length < 2) return 0;
 
-  /** Season numbers AniWorld lists for a show, ascending. 0 = the "Filme" tab. */
+    for (const n of seasons) {
+      const count = await this.episodeCount(slug, n);
+      console.log("aniworld search: " + slug + " staffel-" + n + " has " + count + " episodes (media has " + total + ")");
+      if (count === total) return n;
+    }
+    return 0;
+  }
+
+  // ========================================================== results and ids
+
+  /** Build one search result; the id encodes season/movie/dub for findEpisodes. */
+  makeResult(item: any, dub: boolean, opts: { season?: number; movie?: number | number[]; title?: string }): SearchResult {
+    let id = this.slugOf(item);
+    let url = `${this.base}${item.url}`;
+    const movies = Array.isArray(opts.movie) ? opts.movie : opts.movie ? [opts.movie] : [];
+    if (movies.length > 0) {
+      // "movie:4" for one entry, "movie:4-5" for a run of consecutive entries
+      id += `|movie:${movies.length > 1 ? `${movies[0]}-${movies[movies.length - 1]}` : movies[0]}`;
+      url += `/staffel-0/episode-${movies[0]}`;
+    } else if (opts.season) {
+      id += `|season:${opts.season}`;
+      url += `/staffel-${opts.season}`;
+    }
+    if (dub) id += "|dub";
+    return { id, title: opts.title || item.name, url, subOrDub: dub ? "dub" : "sub" };
+  }
+
+  /** "Show: Title A + Title B" for a film result that is not the pick. */
+  filmName(item: any, films: Film[]): string {
+    return item.name + ": " + films.map((f) => f.title || f.alt || "Film " + f.number).join(" + ");
+  }
+
+  slugOf(item: any): string {
+    return String(item.url).replace("/anime/", "");
+  }
+
+  /** Split an id made by makeResult() back into its parts. */
+  parseId(id: string): { slug: string; dub: boolean; season: number; movies: number[]; legacyMovie: boolean } {
+    const parts = id.split("|");
+    const seasonPart = parts.find((p: string) => p.startsWith("season:"));
+    const moviePart = parts.find((p: string) => p.startsWith("movie:"));
+    return {
+      slug: parts[0],
+      dub: parts.indexOf("dub") !== -1,
+      season: seasonPart ? parseInt(seasonPart.split(":")[1], 10) || 1 : 1,
+      movies: moviePart ? this.parseRange(moviePart.split(":")[1]) : [],
+      legacyMovie: parts.indexOf("movie") !== -1,
+    };
+  }
+
+  /** "4" -> [4], "4-5" -> [4, 5] (at most 50 entries). */
+  parseRange(text: string): number[] {
+    const [a, b] = String(text).split("-").map((n: string) => parseInt(n, 10));
+    const start = a || 1;
+    const end = b && b >= start ? Math.min(b, start + 49) : start;
+    const out: number[] = [];
+    for (let n = start; n <= end; n++) out.push(n);
+    return out;
+  }
+
+  // ============================================================= site helpers
+
+  /** Season numbers AniWorld lists for a show, ascending. 0 = the Filme tab. */
   async seasonNumbers(slug: string): Promise<number[]> {
     const page = await this.fetchText(`${this.base}/anime/${slug}`);
-    const re = new RegExp(`/anime/${this.escapeRegExp(slug)}/staffel-(\\d+)`, "gi");
-
-    const nums: number[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(page)) !== null) {
-      const n = parseInt(m[1], 10);
-      if (nums.indexOf(n) === -1) nums.push(n);
-    }
-    return nums.sort((a, b) => a - b);
+    return this.collectNumbers(page, new RegExp(`/anime/${this.escapeRegExp(slug)}/staffel-(\\d+)`, "gi"));
   }
 
   /** Number of distinct episodes on one season page. */
@@ -875,15 +906,18 @@ class Provider {
 
   /** Distinct episode numbers linked from a season page, ascending. */
   episodeNumbers(slug: string, season: number, html: string): number[] {
-    const re = new RegExp(`/anime/${this.escapeRegExp(slug)}/staffel-${season}/episode-(\\d+)`, "gi");
+    return this.collectNumbers(html, new RegExp(`/anime/${this.escapeRegExp(slug)}/staffel-${season}/episode-(\\d+)`, "gi"));
+  }
 
-    const numbers: number[] = [];
+  /** Distinct numbers captured by a global regex, ascending. */
+  collectNumbers(html: string, re: RegExp): number[] {
+    const nums: number[] = [];
     let m: RegExpExecArray | null;
     while ((m = re.exec(html)) !== null) {
       const n = parseInt(m[1], 10);
-      if (numbers.indexOf(n) === -1) numbers.push(n);
+      if (nums.indexOf(n) === -1) nums.push(n);
     }
-    return numbers.sort((a, b) => a - b);
+    return nums.sort((a, b) => a - b);
   }
 
   /** GET a page of the site; "" if the request fails. */
@@ -901,17 +935,33 @@ class Provider {
     return `${this.base}/anime/${slug}/staffel-${season}/episode-${episode}`;
   }
 
+  /** Visible text pieces of a page, in order. */
+  textNodes(html: string): string[] {
+    return html
+      .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+      .split(/<[^>]+>/)
+      .map((text: string) => this.decodeEntities(text).replace(/\s+/g, " ").trim())
+      .filter((text: string) => text.length > 0);
+  }
+
+  decodeEntities(text: string): string {
+    return text
+      .replace(/&amp;/g, "&")
+      .replace(/&#0?39;|&apos;|&rsquo;/g, "'")
+      .replace(/&quot;/g, '"');
+  }
+
   escapeRegExp(value: string): string {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
-  // =============================================================== episodes
+  // ================================================================= episodes
 
   async findEpisodes(id: string): Promise<EpisodeDetails[]> {
     const { slug, dub, season, movies, legacyMovie } = this.parseId(id);
     const dubSuffix = dub ? "|dub" : "";
 
-    // Movie/OVA entries from the "Filme" tab: one episode each, numbered 1..N.
+    // Filme entries: one episode each, numbered 1..N.
     if (movies.length > 0) {
       return movies.map((k: number, i: number) => ({
         id: `${slug}/staffel-0/episode-${k}${dubSuffix}`,
@@ -921,7 +971,7 @@ class Provider {
       }));
     }
 
-    // (An old id without a movie index lists the whole "Filme" tab.)
+    // A season (an old "|movie" id lists the whole Filme tab).
     const staffel = legacyMovie ? 0 : season;
     const url = `${this.base}/anime/${slug}/staffel-${staffel}`;
     console.log("aniworld episodes: id=" + JSON.stringify(id) + " -> fetching " + url);
@@ -946,31 +996,7 @@ class Provider {
     }));
   }
 
-  /** "4" -> [4], "4-5" -> [4, 5]. */
-  parseRange(text: string): number[] {
-    const [a, b] = String(text).split("-").map((n: string) => parseInt(n, 10));
-    const start = a || 1;
-    const end = b && b >= start ? Math.min(b, start + 49) : start;
-    const out: number[] = [];
-    for (let n = start; n <= end; n++) out.push(n);
-    return out;
-  }
-
-  /** Split an id made by makeResult() back into its parts. */
-  parseId(id: string): { slug: string; dub: boolean; season: number; movies: number[]; legacyMovie: boolean } {
-    const parts = id.split("|");
-    const seasonPart = parts.find((p: string) => p.startsWith("season:"));
-    const moviePart = parts.find((p: string) => p.startsWith("movie:"));
-    return {
-      slug: parts[0],
-      dub: parts.indexOf("dub") !== -1,
-      season: seasonPart ? parseInt(seasonPart.split(":")[1], 10) || 1 : 1,
-      movies: moviePart ? this.parseRange(moviePart.split(":")[1]) : [],
-      legacyMovie: parts.indexOf("movie") !== -1,
-    };
-  }
-
-  // ================================================================= servers
+  // ================================================================== servers
 
   async findEpisodeServer(episode: EpisodeDetails, server: string): Promise<EpisodeServer> {
     const wanted = String(server || "VidMoly").toLowerCase();
