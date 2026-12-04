@@ -76,17 +76,30 @@ class Provider {
 
     // Automatic match for a movie/OVA media: offer the show's films so Seanime
     // can match by title.
-    if (isMovieMedia && media && !season) {
+    if (isMovieMedia && media) {
       return this.expandShows(shows, this.autoLookupLimit, single, async (item, slug) => {
         const nums = await this.seasonNumbers(slug);
         if (nums.indexOf(0) === -1) return [single(item)];
         const list = await this.movieList(slug);
-        const movies = this.pickMovies(list, titles, format, item.name);
-        const matched = this.hasTitleMatch(list, titles, item.name);
+        let movies = this.pickMovies(list, titles, format, item.name);
+        let matched = this.hasTitleMatch(list, titles, item.name);
 
-        // An ONA that is really a series: no film entry matches, so use the
-        // normal (season) result.
-        if (format === "ONA" && !matched) return [single(item)];
+        // "My Hero Academia Season 5 OVA": no shared words with the entries, but
+        // AniWorld tags them with their season ("[OVA1 S5 E26]").
+        if (!matched && season) {
+          const kind = this.kindTags(format);
+          const inSeason = list.filter(
+            (m) => m.season === season && (m.tag === "" || kind.indexOf(m.tag.toLowerCase()) !== -1)
+          );
+          if (inSeason.length > 0) {
+            movies = inSeason;
+            matched = true;
+          }
+        }
+
+        // A media with a season number that matches no film entry (an ONA
+        // series, say) is a normal season; an ONA without one is too.
+        if (!matched && (season || format === "ONA")) return [single(item)];
 
         // Seanime sometimes bundles several AniWorld entries into one media
         // (e.g. "BONUS STAGE" = OVA 4 + OVA 5, "Do-or-Die Training" = (1) + (2)).
@@ -246,7 +259,7 @@ class Provider {
    * entry's original title with a "[Movie]" / "[OVA]" tag, and that title is
    * what AniList's English title corresponds to (the bold one is German).
    */
-  async movieList(slug: string): Promise<{ number: number; title: string; tag: string }[]> {
+  async movieList(slug: string): Promise<{ number: number; title: string; tag: string; season: number }[]> {
     const page = await this.fetchText(`${this.base}/anime/${slug}/staffel-0`);
     const numbers = this.episodeNumbers(slug, 0, page).slice(0, this.maxMovies);
 
@@ -266,6 +279,7 @@ class Provider {
       number: n,
       title: titles[i],
       tag: rows ? rows[i].tag : useLabels ? labels[i].tag : "",
+      season: rows ? rows[i].season : 0,
     }));
     console.log(
       "aniworld search: " + slug + " has " + movies.length + " movie/OVA entries: " +
@@ -279,7 +293,7 @@ class Provider {
    * row's number come the (German) title and then the original title, e.g.
    * "Veldora's diary [Episode 24.5] [OVA]". Returns null if any row is missing.
    */
-  tableRows(html: string, numbers: number[]): { title: string; tag: string }[] | null {
+  tableRows(html: string, numbers: number[]): { title: string; tag: string; season: number }[] | null {
     const nodes = html
       .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
       .split(/<[^>]+>/)
@@ -289,7 +303,7 @@ class Provider {
     let cursor = nodes.findIndex((t: string) => /^titel$/i.test(t));
     if (cursor < 0) cursor = 0;
     const junk = /^(hoster|dub|sub|titel|sprache|wo anschauen|#)$/i;
-    const rows: { title: string; tag: string }[] = [];
+    const rows: { title: string; tag: string; season: number }[] = [];
     for (const n of numbers) {
       let i = -1;
       for (let j = cursor; j < nodes.length - 1; j++) {
@@ -313,7 +327,8 @@ class Provider {
         .replace(/\s*\[(?:Movie|OVA|Special)\d*[^\]]*\]\s*$/i, "")
         .replace(/\s*\[(?:Episode\s*[\d.]+|S\d+E[\d.]+)\]\s*$/i, "")
         .trim();
-      rows.push({ title, tag });
+      const seasonMatch = original.match(/\bS(\d{1,2})\s*E\d/i);
+      rows.push({ title, tag, season: seasonMatch ? parseInt(seasonMatch[1], 10) : 0 });
       cursor = i + 1;
     }
     return rows;
