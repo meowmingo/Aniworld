@@ -29,7 +29,7 @@ class Provider {
   // first few search results get that treatment.
   manualLookupLimit: number = 5;
   autoLookupLimit: number = 3;
-  maxMovies: number = 15;
+  maxMovies: number = 40;
 
   // The <script type="application/json"> block holding VOE's packed stream data.
   voePayloadRe: RegExp = /<script\b[^>]*type=["']application\/json["'][^>]*>([\s\S]*?)<\/script>/i;
@@ -274,7 +274,8 @@ class Provider {
     } else if (labels.length === numbers.length) {
       films = numbers.map((n: number, i: number) => ({ number: n, title: labels[i].title, alt: "", tag: labels[i].tag, season: 0 }));
     } else {
-      const titles = await Promise.all(numbers.map((n: number) => this.movieTitle(slug, n)));
+      // Each entry's page is one request, so only the first 20 are read.
+      const titles = await Promise.all(numbers.map((n: number, i: number) => (i < 20 ? this.movieTitle(slug, n) : Promise.resolve(""))));
       films = numbers.map((n: number, i: number) => ({ number: n, title: titles[i], alt: "", tag: "", season: 0 }));
     }
 
@@ -387,7 +388,14 @@ class Provider {
     queryText: string
   ): Promise<SearchResult[]> {
     const total = media.episodeCount ? Number(media.episodeCount) : 0;
-    const candidates: { score: number; evidence: boolean; why: string; build: (title: string) => SearchResult }[] = [];
+    const candidates: {
+      score: number;
+      evidence: boolean;
+      film: boolean;
+      slug: string;
+      why: string;
+      build: (title: string) => SearchResult;
+    }[] = [];
 
     for (let i = 0; i < shows.length && i < this.autoLookupLimit; i++) {
       const item = shows[i];
@@ -405,6 +413,8 @@ class Provider {
           candidates.push({
             score: isShow ? 2.5 : showFit >= 0.8 ? 2 * showFit : 0.2 * showFit,
             evidence: isShow || showFit >= 0.8,
+            film: false,
+            slug,
             why: `${slug} as a show (name fit ${showFit.toFixed(2)})`,
             build: (title: string) => this.makeResult(item, dub, season ? { season, title: title || item.name } : { title: title || item.name }),
           });
@@ -418,6 +428,8 @@ class Provider {
       candidates.push({
         score: unit.score + 0.5 * showFit,
         evidence: unit.evidence,
+        film: true,
+        slug,
         why: `${slug} film ${numbers.join("+")} (${unit.why})`,
         build: (title: string) => this.makeResult(item, dub, { movie: numbers, title: title || this.filmName(item, unit.films) }),
       });
@@ -429,8 +441,16 @@ class Provider {
     }
     if (candidates.length === 0) return [];
     if (!filmFormat && !candidates[0].evidence) {
-      console.log("aniworld match: no film entry fits, treating it as a series");
-      return [];
+      // An ONA that fits no film entry is usually a normal series. But if the
+      // title names a season ("Season 5 OVA") and that season's episode count
+      // is far off the media's (25 vs 2), the season is wrong; keep the best
+      // film guess instead.
+      const top = candidates[0];
+      if (!top.film || !season || !total || (await this.seasonFits(top.slug, season, total))) {
+        console.log("aniworld match: no film entry fits, treating it as a series");
+        return [];
+      }
+      console.log("aniworld match: staffel-" + season + " doesn't have " + total + " episodes, keeping the best film guess");
     }
     return candidates.map((c, i) => c.build(i === 0 ? queryText : ""));
   }
@@ -511,6 +531,12 @@ class Provider {
       }
     }
     return best;
+  }
+
+  /** Whether a show's season has about as many episodes as the media. */
+  async seasonFits(slug: string, season: number, total: number): Promise<boolean> {
+    const count = await this.episodeCount(slug, season);
+    return count > 0 && Math.abs(count - total) <= Math.max(1, Math.round(total * 0.1));
   }
 
   /** AniList format -> the AniWorld tags that fit it. */
