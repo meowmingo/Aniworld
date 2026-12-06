@@ -40,17 +40,14 @@ Online streaming extension for Seanime, for aniworld.to (German dub and sub).
 
 ## Version history
 
-### 1.2.2 · 6 Dec 2026
-- Patch notes added to the extension details in Seanime.
-- Description fixed.
-
-### 1.2.1 · 6 Dec 2026
+### 1.2.1 · 6 Dec 2026 · current
 - Films that a show lists as the episodes of a season open only their own
   episode instead of the whole season (the Garden of Sinners chapters 1–8).
 - Picked by the film's title, or by its "Chapter N" number. Seasons of
   normal episodes are not affected.
 - If a film still shows the whole season: remove its manual match and empty
   the stream cache once.
+- Patch notes added to the extension details in Seanime; description fixed.
 
 ### 1.2.0 · 4 Dec 2026
 - Cleaner code with no change in behaviour (identical results in all 629
