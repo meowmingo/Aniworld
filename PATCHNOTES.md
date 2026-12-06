@@ -2,7 +2,13 @@
 
 Online streaming extension for Seanime, for aniworld.to (German dub and sub).
 
-## 1.2.0 · current
+## 1.2.1 · current
+
+### Filme tab names
+- Every naming style AniWorld uses in its Filme tabs is now understood (checked against all 2,516 shows): [Bonus], [Recap], [Episode N], [Ep1], [Season N], [S2], (S02), [Fortsetzung nach S2], [Compilation Movie], [ONA] and misspellings like [Spcecial] or [Epiosde].
+- Entries with these names now load and match the right season.
+
+## 1.2.0
 
 ### New
 - VOE added as a server, alongside Vidmoly.
