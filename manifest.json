@@ -2,7 +2,7 @@
   "id": "aniworld",
   "name": "AniWorld",
   "description": "AniWorld is an online streaming provider for German subs and dubs.",
-  "notes": "What's new in 1.2.2\n• Films that a show lists as the episodes of a season now open only their own episode instead of the whole season. Example: the Garden of Sinners chapters are staffel-1 episodes 1–8, so Chapter 3 opens episode 3 and Chapter 8 (The Final Chapter) opens episode 8, Epilog.\n• Picked by the film's title, or by its \"Chapter N\" number; seasons of normal episodes are not affected.\n• If a film still shows the whole season, remove its manual match and empty the stream cache once.",
+  "notes": "AniWorld 1.2.2\n\nAuto matching\n• Seasons found from the title (\"Season 2\", \"2nd Season\", \"II\", \"×2\", KonoSuba 2) or by episode count.\n• Seasons split into parts on AniList (Durarara!!×2) open only their own episodes.\n• Movies, OVAs, ONAs and specials matched to the Filme tab, including bundled entries (KonoSuba Bonus Stage, MHA Make It! Do-or-Die) and OVA sets (MHA Season 5 OVAs).\n• Films listed as episodes of a season open only their own episode (the Garden of Sinners).\n• Same match whether Seanime searches with the Japanese or the English title.\n\nManual matching\n• Lists every season and Filme entry, with English titles.\n\nPlayback\n• VOE and Vidmoly; the subtitled version plays when an episode has no German dub.",
   "manifestURI": "https://raw.githubusercontent.com/meowmingo/Aniworld/main/manifest.json",
   "version": "1.2.2",
   "author": "Meo",
