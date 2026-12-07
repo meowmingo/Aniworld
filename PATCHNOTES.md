@@ -2,7 +2,20 @@
 
 Online streaming extension for Seanime, for aniworld.to (German dub and sub).
 
-## 1.2.1 · current
+## 1.2.3 · current
+
+### Auto Match
+- Tested against every show on AniWorld with Seanime's own matching: 96% of shows now open the right show with the right episodes on their own.
+- Shows that AniWorld lists under a German or Western name are now found (e.g. Mila Superstar for Attack No.1, Saber Rider, Maya the Bee, A Will Eternal).
+
+### Movies, OVAs and specials
+- Movies, OVAs and specials that AniWorld doesn't have now show as not found, instead of opening the TV series or a different film.
+- Filme entries are read more reliably, including entries without a German title.
+
+### Long-running shows
+- Shows with many season tabs (e.g. Detective Conan, One Piece) load noticeably faster.
+
+## 1.2.1
 
 ### Long-running shows
 - Shows that AniWorld splits into many seasons now load every episode, not just season 1 (e.g. Naruto, Bleach, InuYasha, Hikaru no Go).
