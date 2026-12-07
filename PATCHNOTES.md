@@ -8,11 +8,6 @@ Online streaming extension for Seanime, for aniworld.to (German dub and sub).
 - Expanded auto matching across the AniWorld catalogue: about 97% of shows now open the right show with the right episodes on their own, up from about 95.7% in 1.2.0.
 - Shows that AniWorld lists under a German or Western name are now found (e.g. Mila Superstar for Attack No.1, Saber Rider, Maya the Bee, A Will Eternal).
 
-### Movies, OVAs and specials
-- Numbered films open the right entry (e.g. Broken Blade 1–6), plainly named films too (e.g. Psycho-Pass: The Movie, Cowboy Bebop: The Movie), and films listed as episodes of a show (e.g. The Legend of Hei 1 and 2).
-- Movies, OVAs and specials that AniWorld doesn't have now show as not found, instead of opening the TV series or a different film.
-- Filme entries are read more reliably, including entries without a German title.
-
 ### Seasons
 - Shows that AniWorld keeps in one season tab are split correctly (e.g. Aldnoah.Zero Season 2 opens episodes 13–24).
 - Shows with many season tabs (e.g. Detective Conan, One Piece) load noticeably faster.
