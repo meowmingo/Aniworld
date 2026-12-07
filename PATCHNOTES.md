@@ -2,7 +2,7 @@
 
 Online streaming extension for Seanime, for aniworld.to (German dub and sub).
 
-## 1.2.3 · current
+## 1.2.2 · current
 
 ### Auto Match
 - Tested against every show on AniWorld with Seanime's own matching: 96% of shows now open the right show with the right episodes on their own.
