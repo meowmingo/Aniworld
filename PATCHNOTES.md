@@ -2,7 +2,12 @@
 
 Online streaming extension for Seanime, for aniworld.to (German dub and sub).
 
-## 1.2.2 · current
+## 1.2.3 · current
+
+- Small fixes for matching.
+- Added 2 more hosters: Filemoon and Doodstream.
+
+## 1.2.2
 
 ### Catalogue
 - Expanded auto matching across the AniWorld catalogue: about 97% of shows now open the right show with the right episodes on their own, up from about 95.7% in 1.2.0.
