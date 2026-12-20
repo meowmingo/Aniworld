@@ -19,6 +19,11 @@
  *   <slug>|movie              (old ids) the whole Filme tab
  *   ... plus "|dub" for the German dub.
  *
+ * Known matches: mapping.json (next to this file on GitHub) lists AniList ids
+ * whose match has been checked against the whole catalogue, and ids AniWorld
+ * doesn't have (an empty entry), so those never fall back to a similar show.
+ * Automatic matches look there first; anything not listed is matched live.
+ *
  * How matching works:
  *   Series   the season marker in any title ("II", "2nd Season", "x2", ...), else
  *            the season whose episode count equals the media's, else season 1.
@@ -102,7 +107,7 @@ class Provider {
 
   getSettings(): Settings {
     return {
-      episodeServers: ["VOE", "VidMoly"],
+      episodeServers: ["VOE", "VidMoly", "Filemoon", "Doodstream"],
       supportsDub: true,
     };
   }
@@ -110,6 +115,8 @@ class Provider {
   // ==================================================================== search
 
   async search(query: SearchOptions): Promise<SearchResult[]> {
+    const known = await this.knownMatch(query);
+    if (known) return known;
     const results = this.labelUnits(await this.searchOnce(query), (query as any).media);
     // Nothing found under the names Seanime sends: AniWorld may list the show
     // under another one (a German or Western title, e.g. "Mila Superstar" for
@@ -136,6 +143,68 @@ class Provider {
     const units = results.filter((r: SearchResult) => r.id.split("|").slice(1).filter((p: string) => p !== "dub").length > 0);
     if (units.length !== 1) return results;
     return results.map((r: SearchResult) => (r === units[0] ? Object.assign({}, r, { title }) : r));
+  }
+
+  // ============================================================ known matches
+
+  mappingUrl: string = "https://raw.githubusercontent.com/meowmingo/Aniworld/main/mapping.json";
+  mapping: { [id: string]: string } | null = null;
+  mappingAt: number = 0;
+
+  /** The checked matches, downloaded at most every 6 hours; null if unavailable. */
+  async loadMapping(): Promise<{ [id: string]: string } | null> {
+    if (this.mapping && Date.now() - this.mappingAt < 6 * 3600 * 1000) return this.mapping;
+    try {
+      const res = await fetch(this.mappingUrl, { timeout: 15 } as any);
+      const data = JSON.parse(await res.text());
+      if (data && data.map && typeof data.map === "object") {
+        this.mapping = data.map;
+        this.mappingAt = Date.now();
+        console.log(this.site + " known matches: " + Object.keys(data.map).length + " (" + (data.updated || "?") + ")");
+      }
+    } catch (e) {
+      console.log(this.site + " known matches unavailable, matching live: " + e);
+      this.mappingAt = Date.now() - 5 * 3600 * 1000; // try again in an hour
+    }
+    return this.mapping;
+  }
+
+  /**
+   * Automatic match from mapping.json: [] for media AniWorld doesn't have,
+   * one result for a checked match (finished shows only: a running show can
+   * get new seasons), null to match live. A checked match whose season page
+   * has no episodes any more (show moved or renamed) is matched live too.
+   */
+  async knownMatch(query: SearchOptions): Promise<SearchResult[] | null> {
+    const media: any = (query as any).media;
+    if (!media || !media.id) return null;
+    const map = await this.loadMapping();
+    if (!map) return null;
+    const key = String(media.id);
+    if (!(key in map)) return null;
+    const spec = String(map[key] || "");
+    if (!spec) {
+      console.log(this.site + " search: AniList " + key + " is known not to be on AniWorld");
+      return [];
+    }
+    if (String(media.status || "").toUpperCase() !== "FINISHED") return null;
+    const id = this.parseId(spec);
+    const first = id.movies.length > 0 ? 0 : id.seasons.length === 2 ? id.seasons[0] : id.season;
+    try {
+      if ((await this.episodeCount(id.slug, first)) === 0) {
+        console.log(this.site + " search: known match " + spec + " has no episodes now, matching live");
+        return null;
+      }
+    } catch (e) {
+      return null;
+    }
+    const dub = !!query.dub;
+    let url = `${this.base}/${this.section}/${id.slug}`;
+    if (id.movies.length > 0) url += `/staffel-0/episode-${id.movies[0]}`;
+    else if (first > 1 || spec.indexOf("|season") !== -1) url += `/staffel-${first}`;
+    const title = String(media.englishTitle || media.romajiTitle || id.slug);
+    console.log(this.site + " search: known match for AniList " + key + ": " + spec);
+    return [{ id: spec + (dub ? "|dub" : ""), title, url, subOrDub: dub ? "dub" : "sub" }];
   }
 
   /** The media's other Latin-script names on AniList (synonyms), cached per id. */
@@ -2012,7 +2081,7 @@ class Provider {
 
   async findEpisodeServer(episode: EpisodeDetails, server: string): Promise<EpisodeServer> {
     const wanted = String(server || "VidMoly").toLowerCase();
-    if (wanted !== "voe" && wanted !== "vidmoly") {
+    if (["voe", "vidmoly", "filemoon", "doodstream"].indexOf(wanted) === -1) {
       throw new Error("Server " + server + " is not supported.");
     }
 
@@ -2053,9 +2122,10 @@ class Provider {
     console.log(this.site + ": using " + wanted + " [" + pick.label + "]");
 
     const target = pick.path.indexOf("http") === 0 ? pick.path : this.base + pick.path;
-    return wanted === "voe"
-      ? this.resolveVoe(target, episode.url)
-      : this.resolveVidmoly(target, episode.url);
+    if (wanted === "voe") return this.resolveVoe(target, episode.url);
+    if (wanted === "filemoon") return this.resolveFilemoon(target, episode.url);
+    if (wanted === "doodstream") return this.resolveDoodstream(target, episode.url);
+    return this.resolveVidmoly(target, episode.url);
   }
 
   /** The hoster buttons (VOE, VidMoly, ...) of an episode page. */
@@ -2112,6 +2182,192 @@ class Provider {
       server: "VidMoly",
       headers: { "Referer": "https://vidmoly.net/", "User-Agent": this.userAgent },
       videoSources: [{ url: (m[1] || m[0]).replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }],
+    };
+  }
+
+
+  // ------------------------------------------------------------------ Filemoon
+
+  /**
+   * Filemoon: AniWorld's play-url leads to a Filemoon domain (domains rotate),
+   * which either plays through the newer player (an /api/videos/<id> answer
+   * with AES-GCM encrypted sources) or has the stream in a packed script,
+   * sometimes inside an iframe.
+   */
+  async resolveFilemoon(target: string, referer: string): Promise<EpisodeServer> {
+    let res = await fetch(target, { headers: { "User-Agent": this.userAgent, "Referer": referer } });
+    let html = await res.text();
+    let pageUrl: string = (res as any).url || target;
+    console.log(this.site + ": Filemoon page status " + res.status + " at " + pageUrl.split("?")[0]);
+
+    for (let hop = 0; hop < 2; hop++) {
+      const fromApi = await this.filemoonApi(pageUrl);
+      if (fromApi.length > 0) return this.filemoonServer(fromApi, pageUrl);
+      const packed = this.unpackPacked(html) + "\n" + html;
+      const m3u8 = packed.match(/https?:\/\/[^"'\s\\<>]+\.m3u8[^"'\s\\<>]*/i);
+      if (m3u8) return this.filemoonServer([{ url: m3u8[0].replace(/\\\//g, "/"), type: "m3u8", quality: "auto", subtitles: [] }], pageUrl);
+      const frame = html.match(/<iframe[^>]+src=["']([^"']+)["']/i);
+      if (!frame) break;
+      const next = new URL(frame[1].replace(/&amp;/g, "&"), pageUrl).toString();
+      console.log(this.site + ": Filemoon player in iframe: " + next.split("?")[0]);
+      res = await fetch(next, { headers: { "User-Agent": this.userAgent, "Referer": pageUrl } });
+      html = await res.text();
+      pageUrl = (res as any).url || next;
+    }
+    console.log(this.site + ": Filemoon page without a stream (length " + html.length + "): " + html.replace(/\s+/g, " ").slice(0, 300));
+    throw new Error("Could not find a stream URL in the Filemoon page.");
+  }
+
+  filemoonServer(sources: VideoSource[], pageUrl: string): EpisodeServer {
+    console.log(this.site + ": Filemoon " + sources.length + " source(s), type " + sources[0].type);
+    return { server: "Filemoon", headers: { "Referer": pageUrl, "User-Agent": this.userAgent }, videoSources: sources };
+  }
+
+  /** The newer Filemoon player: /e/<id> or /d/<id> pages ask /api/videos/<id>. */
+  async filemoonApi(pageUrl: string): Promise<VideoSource[]> {
+    let url: URL;
+    try {
+      url = new URL(pageUrl);
+    } catch (e) {
+      return [];
+    }
+    const path = url.pathname.split("/");
+    const id = path.length >= 3 && path[1].length === 1 && /^[A-Za-z0-9]+$/.test(path[2]) ? path[2] : "";
+    if (!id) return [];
+    try {
+      const res = await fetch(`${url.origin}/api/videos/${id}`, { headers: { "User-Agent": this.userAgent, "Referer": pageUrl, "Accept": "application/json" } });
+      if (!res.ok) return [];
+      const answer = JSON.parse(await res.text());
+      const text = answer && answer.playback ? this.decryptFilemoon(answer.playback) : "";
+      if (!text) return [];
+      const found: any[] = JSON.parse(text).sources || [];
+      return found
+        .filter((s: any) => s && typeof s.url === "string")
+        .map((s: any, i: number) => ({
+          url: s.url,
+          type: /mpegurl/i.test(String(s.mime_type || "")) || /\.m3u8(\?|$)/i.test(s.url) ? "m3u8" : "mp4",
+          quality: s.label ? String(s.label) : s.height ? s.height + "p" : "auto " + (i + 1),
+          subtitles: [],
+        } as VideoSource));
+    } catch (e) {
+      console.log(this.site + ": Filemoon api failed: " + e);
+      return [];
+    }
+  }
+
+  /**
+   * The newer player's playback data: the AES key is the two key parts named
+   * by "version" (the v-th and the (31-v)-th) or, without a usable version,
+   * all parts in order; the payload is AES-GCM ciphertext with a 16-byte tag
+   * at the end (not checked). GCM's keystream is AES(IV + counter), counters
+   * starting at 2.
+   */
+  decryptFilemoon(playback: any): string {
+    const parts: string[] = Array.isArray(playback.key_parts) ? playback.key_parts : [];
+    if (parts.length === 0 || typeof playback.iv !== "string" || typeof playback.payload !== "string") return "";
+    const v = Number(playback.version);
+    const pair = v % 1 === 0 && v >= 1 && v <= 20 && v <= parts.length && 31 - v <= parts.length;
+    const key = (pair ? [parts[v - 1], parts[30 - v]] : parts).map((p: string) => this.base64Hex(p)).join("");
+    const iv = this.base64Hex(playback.iv);
+    const sealed = this.base64Hex(playback.payload);
+    if (iv.length !== 24 || sealed.length <= 32) return "";
+    const cipher = sealed.slice(0, -32);
+    const out: string[] = [];
+    for (let at = 0, counter = 2; at < cipher.length; at += 32, counter++) {
+      out.push(this.xorHex(cipher.slice(at, at + 32), this.aesBlock(key, iv + ("00000000" + counter.toString(16)).slice(-8))));
+    }
+    return CryptoJS.enc.Utf8.stringify(CryptoJS.enc.Hex.parse(out.join("")));
+  }
+
+  /** AES of one 16-byte block (hex in and out), using CryptoJS's AES-CBC on an empty message. */
+  aesBlock(keyHex: string, blockHex: string): string {
+    const padding = "10".repeat(16);
+    const encrypted = CryptoJS.AES.encrypt("", CryptoJS.enc.Hex.parse(keyHex), { iv: CryptoJS.enc.Hex.parse(this.xorHex(blockHex, padding)) });
+    return encrypted.toString(CryptoJS.enc.Hex).slice(0, 32);
+  }
+
+  xorHex(a: string, b: string): string {
+    const bytes: string[] = [];
+    for (let i = 0; i + 1 < a.length; i += 2) {
+      const x = parseInt(a.substr(i, 2), 16) ^ parseInt(b.substr(i, 2), 16);
+      bytes.push((x < 16 ? "0" : "") + x.toString(16));
+    }
+    return bytes.join("");
+  }
+
+  base64Hex(text: string): string {
+    let value = String(text).split("-").join("+").split("_").join("/").replace(/\s+/g, "");
+    while (value.length % 4 !== 0) value += "=";
+    return CryptoJS.enc.Hex.stringify(CryptoJS.enc.Base64.parse(value));
+  }
+
+  /** Scripts packed with eval(function(p,a,c,k,e,d){...}), unpacked. */
+  unpackPacked(html: string): string {
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const packed = /eval\(function\(p,a,c,k,e,[dr]\)\{[\s\S]*?\}\(\s*'([\s\S]*?)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'([\s\S]*?)'\.split\('\|'\)/g;
+    let out = "";
+    let m: RegExpExecArray | null;
+    while ((m = packed.exec(html)) !== null) {
+      const code = m[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\");
+      const radix = parseInt(m[2], 10);
+      const words = m[4].split("|");
+      if (!radix || radix > 62) continue;
+      const index = (word: string): number => {
+        let n = 0;
+        for (const ch of word) {
+          const d = digits.indexOf(ch);
+          if (d < 0 || d >= radix) return -1;
+          n = n * radix + d;
+        }
+        return n;
+      };
+      out += code.replace(/\b\w+\b/g, (word: string) => {
+        const i = index(word);
+        return i >= 0 && i < words.length && words[i] ? words[i] : word;
+      }) + "\n";
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- Doodstream
+
+  /**
+   * Doodstream: the embed page names a "/pass_md5/..." URL that answers the
+   * file's base URL; the playable URL is that base + 10 random characters +
+   * "?token=<last part of the pass_md5 path>&expiry=<now>".
+   */
+  async resolveDoodstream(target: string, referer: string): Promise<EpisodeServer> {
+    let res = await fetch(target, { headers: { "User-Agent": this.userAgent, "Referer": referer } });
+    let html = await res.text();
+    let pageUrl: string = (res as any).url || target;
+    if (html.indexOf("/pass_md5/") === -1) {
+      const next = this.findJsRedirect(html);
+      if (next) {
+        console.log(this.site + ": Doodstream forwards to " + next.split("?")[0]);
+        res = await fetch(next, { headers: { "User-Agent": this.userAgent, "Referer": pageUrl } });
+        html = await res.text();
+        pageUrl = (res as any).url || next;
+      }
+    }
+    const pass = html.match(/\/pass_md5\/[^'"\s<>]+/);
+    if (!pass) {
+      const title = (html.match(/<title>([\s\S]*?)<\/title>/i) || ["", ""])[1].trim();
+      console.log(this.site + ": Doodstream page without pass_md5 (status " + res.status + ", title \"" + title + "\")");
+      throw new Error(/not found|removed|deleted/i.test(title) ? "The Doodstream video was removed." : "Could not find the Doodstream stream.");
+    }
+    const origin = new URL(pageUrl).origin;
+    const passRes = await fetch(origin + pass[0], { headers: { "User-Agent": this.userAgent, "Referer": pageUrl } });
+    const base = String(await passRes.text()).trim();
+    if (!/^https?:\/\//i.test(base)) throw new Error("Doodstream gave no file URL (status " + passRes.status + ").");
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let random = "";
+    for (let i = 0; i < 10; i++) random += letters.charAt(Math.floor(Math.random() * letters.length));
+    const url = `${base}${random}?token=${pass[0].split("/").pop() || ""}&expiry=${Date.now()}`;
+    console.log(this.site + ": Doodstream file on " + new URL(url).origin);
+    return {
+      server: "Doodstream",
+      headers: { "Referer": origin + "/", "User-Agent": this.userAgent },
+      videoSources: [{ url, type: "mp4", quality: "auto", subtitles: [] }],
     };
   }
 
