@@ -2195,10 +2195,11 @@ class Provider {
    * sometimes inside an iframe.
    */
   async resolveFilemoon(target: string, referer: string): Promise<EpisodeServer> {
-    let res = await fetch(target, { headers: { "User-Agent": this.userAgent, "Referer": referer } });
-    let html = await res.text();
-    let pageUrl: string = (res as any).url || target;
-    console.log(this.site + ": Filemoon page status " + res.status + " at " + pageUrl.split("?")[0]);
+    const opened = await this.openHoster(target, referer);
+    let res: any = null;
+    let html = opened.html;
+    let pageUrl: string = opened.url;
+    console.log(this.site + ": Filemoon page status " + opened.status + " at " + pageUrl.split("?")[0]);
 
     for (let hop = 0; hop < 2; hop++) {
       const fromApi = await this.filemoonApi(pageUrl);
@@ -2337,9 +2338,11 @@ class Provider {
    * "?token=<last part of the pass_md5 path>&expiry=<now>".
    */
   async resolveDoodstream(target: string, referer: string): Promise<EpisodeServer> {
-    let res = await fetch(target, { headers: { "User-Agent": this.userAgent, "Referer": referer } });
-    let html = await res.text();
-    let pageUrl: string = (res as any).url || target;
+    const opened = await this.openHoster(target, referer);
+    let res: any = { status: opened.status };
+    let html = opened.html;
+    let pageUrl: string = opened.url;
+    console.log(this.site + ": Doodstream page at " + pageUrl.split("?")[0]);
     if (html.indexOf("/pass_md5/") === -1) {
       const next = this.findJsRedirect(html);
       if (next) {
@@ -2403,11 +2406,67 @@ class Provider {
     if (sources.length === 0) throw new Error("VOE stream data could not be decoded.");
     console.log(this.site + ": VOE decoded " + sources.length + " source(s), type " + sources[0].type);
 
+    const streamHeaders = { "Referer": finalUrl, "User-Agent": this.userAgent };
+    if (sources[0].type === "m3u8" && !(await this.hlsWorks(sources[0].url, streamHeaders))) {
+      console.log(this.site + ": VOE stream doesn't answer right now, leaving VOE out for this episode");
+      throw new Error("The VOE stream isn't available right now. Try another server.");
+    }
+
     return {
       server: "VOE",
-      headers: { "Referer": finalUrl, "User-Agent": this.userAgent },
+      headers: streamHeaders,
       videoSources: sources,
     };
+  }
+
+  /**
+   * Opens a hoster link and follows its redirects one step at a time, so the
+   * real address is known: Seanime's fetch doesn't report where an automatic
+   * redirect ended up, and hosters (Doodstream's pass_md5, Filemoon's api)
+   * need their own origin. Also follows a JavaScript redirect page once.
+   */
+  async openHoster(target: string, referer: string): Promise<{ url: string; html: string; status: number }> {
+    let url = target, ref = referer, res: any = null;
+    for (let hop = 0; hop < 6; hop++) {
+      res = await fetch(url, { headers: { "User-Agent": this.userAgent, "Referer": ref }, redirect: "manual" } as any);
+      const h = (res && res.headers) || {};
+      const loc = (typeof h.get === "function" ? h.get("location") : h["Location"] || h["location"]) || "";
+      if (res.status >= 300 && res.status < 400 && loc) {
+        ref = url;
+        url = new URL(loc, url).toString();
+        continue;
+      }
+      break;
+    }
+    let html = await res.text();
+    const js = html.length < 20000 ? this.findJsRedirect(html) : "";
+    if (js && new URL(js, url).host !== new URL(url).host) {
+      ref = url;
+      url = new URL(js, url).toString();
+      res = await fetch(url, { headers: { "User-Agent": this.userAgent, "Referer": ref } });
+      html = await res.text();
+    }
+    return { url, html, status: res.status };
+  }
+
+  /**
+   * Checks that an HLS stream really answers before it's offered: the playlist
+   * and its first variant must both be real playlists. VOE's CDN sometimes
+   * hands out links whose playlists come back empty or as an error page;
+   * those would only fail later in the player as an HLS error.
+   */
+  async hlsWorks(url: string, headers: { [k: string]: string }): Promise<boolean> {
+    try {
+      const master = await fetch(url, { headers, timeout: 12 } as any);
+      const text = await master.text();
+      if (!master.ok || text.indexOf("#EXTM3U") === -1) return false;
+      const line = text.split("\n").map((l: string) => l.trim()).find((l: string) => l && l.charAt(0) !== "#");
+      if (!line || !/\.m3u8/i.test(line)) return true; // media playlist already, or segments listed directly
+      const variant = await fetch(new URL(line, url).toString(), { headers, timeout: 12 } as any);
+      return variant.ok && (await variant.text()).indexOf("#EXTM3U") !== -1;
+    } catch (e) {
+      return false;
+    }
   }
 
   /** Destination of a `location = "..."`, `location.replace("...")` style redirect, or "". */
